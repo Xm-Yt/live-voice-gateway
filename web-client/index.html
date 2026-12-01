@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live Voice Gateway — Test Client</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1117;
+      --card: #181c26;
+      --border: #2a3142;
+      --text: #e6e9f2;
+      --muted: #8e97ad;
+      --accent: #5b8cff;
+      --danger: #ef5350;
+      --ok: #34d399;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    .panel {
+      width: min(640px, 100%);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 600;
+    }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      background: #222838;
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .badge[data-state="listening"] { color: var(--ok); border-color: var(--ok); }
+    .badge[data-state="thinking"] { color: var(--warn); border-color: var(--warn); }
+    .badge[data-state="speaking"] { color: var(--accent); border-color: var(--accent); }
+    .badge[data-state="error"] { color: var(--danger); border-color: var(--danger); }
+    .row {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+    label {
+      font-size: 0.85rem;
+      color: var(--muted);
+      display: block;
+      margin-bottom: 6px;
+    }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #10131a;
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    button {
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #23293a;
+      color: var(--text);
+      font-size: 0.9rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #fff;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .subtitles {
+      background: #11141c;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 110px;
+    }
+    .sub-line {
+      font-size: 0.92rem;
+      line-height: 1.5;
+    }
+    .sub-role {
+      font-size: 0.75rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-right: 8px;
+    }
+    .metrics {
+      font-size: 0.8rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .error {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(239, 83, 80, 0.12);
+      border: 1px solid var(--danger);
+      color: #ffb4b2;
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <header>
+      <h1>Live Voice Gateway</h1>
+      <span id="state-badge" class="badge" data-state="idle">Idle</span>
+    </header>
+
+    <div>
+      <label for="ws-url">Gateway WebSocket URL</label>
+      <input id="ws-url" type="text" spellcheck="false" />
+    </div>
+
+    <div class="row">
+      <button id="btn-start" class="primary">Start Call</button>
+      <button id="btn-mute" disabled>Mute</button>
+      <button id="btn-stop" class="danger" disabled>Hang Up</button>
+    </div>
+
+    <div id="error-box" class="error" hidden></div>
+
+    <section class="subtitles">
+      <div class="sub-line"><span class="sub-role">User</span><span id="sub-user">...</span></div>
+      <div class="sub-line"><span class="sub-role">Assistant</span><span id="sub-assistant">...</span></div>
+    </section>
+
+    <div id="metrics" class="metrics">Latency: waiting for first turn...</div>
+  </main>
+
+  <script src="./voice-call.js"></script>
+  <script>
+    (function () {
+      const api = globalThis.LiveVoiceCall;
+      const wsInput = document.getElementById('ws-url');
+      const stateBadge = document.getElementById('state-badge');
+      const btnStart = document.getElementById('btn-start');
+      const btnMute = document.getElementById('btn-mute');
+      const btnStop = document.getElementById('btn-stop');
+      const errorBox = document.getElementById('error-box');
+      const subUser = document.getElementById('sub-user');
+      const subAssistant = document.getElementById('sub-assistant');
+      const metricsEl = document.getElementById('metrics');
+
+      const defaultWs = location.host
+        ? `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/voice`
+        : api.DEFAULT_VOICE_GATEWAY_URL;
+      wsInput.value = defaultWs;
+
+      const engine = api.createVoiceCallEngine({
+        getGatewayUrl: () => wsInput.value,
+        startAudio: (opts) => api.createBrowserAudioBridge({
+          ...opts,
+          workletUrl: './voice-call-worklet.js',
+        }),
+        onState(next) {
+          stateBadge.dataset.state = next;
+          stateBadge.textContent = api.VOICE_STATE_LABELS[next] || next;
+          const active = next !== 'idle' && next !== 'error';
+          btnStart.disabled = active;
+          btnMute.disabled = !active;
+          btnStop.disabled = !active;
+          if (!active) btnMute.textContent = 'Mute';
+        },
+        onSubtitle({ user, assistant }) {
+          subUser.textContent = user || '...';
+          subAssistant.textContent = assistant || '...';
+        },
+        onLatency(snap) {
+          const parts = [
+            snap.sttMs !== null ? `STT: ${snap.sttMs}ms` : null,
+            snap.llmFirstMs !== null ? `LLM 1st: ${snap.llmFirstMs}ms` : null,
+            snap.ttsFirstMs !== null ? `TTS 1st: ${snap.ttsFirstMs}ms` : null,
+            snap.audioFirstMs !== null ? `Audio 1st: ${snap.audioFirstMs}ms` : null,
+          ].filter(Boolean);
+          metricsEl.textContent = parts.length ? parts.join(' | ') : 'Latency: n/a';
+        },
+        onError(msg) {
+          if (msg) {
+            errorBox.textContent = msg;
+            errorBox.hidden = false;
+          } else {
+            errorBox.hidden = true;
+          }
+        },
+      });
+
+      btnStart.addEventListener('click', () => void engine.start());
+      btnStop.addEventListener('click', () => engine.stop());
+      btnMute.addEventListener('click', () => {
+        const muted = engine.setMuted(!engine.isMuted());
+        btnMute.textContent = muted ? 'Unmute' : 'Mute';
+      });
+    })();
+  </script>
+</body>
+</html>
