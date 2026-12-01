@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 40" width="100%" role="img" aria-label="STRUCTURE | 目录结构">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#fff0f6"/>
+      <stop offset="100%" stop-color="#faf5ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="896" height="36" rx="18" fill="url(#g)" stroke="#f9bfd4" stroke-width="1.4"/>
+  <rect x="4" y="4" width="124" height="32" rx="16" fill="#fb7185"/>
+  <text x="66" y="24.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="800" fill="#ffffff" letter-spacing="1">STRUCTURE</text>
+  <text x="144" y="24.5" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#5b233d">目录结构 · Project Layout</text>
+  <ellipse cx="874" cy="20" rx="5" ry="2.8" transform="rotate(-20 874 20)" fill="#fb7185"/>
+</svg>

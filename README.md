@@ -1,15 +1,21 @@
 <div align="center">
 
-# Live Voice Gateway
+[![中文](https://img.shields.io/badge/%E4%B8%AD%E6%96%87-ff7aa8?style=for-the-badge)](#中文)
+[![English](https://img.shields.io/badge/English-c084fc?style=for-the-badge)](#english)
+[![Quickstart](https://img.shields.io/badge/Quickstart-f472b6?style=for-the-badge)](#quickstart)
 
-**基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关**
+<br />
+
+<img src="assets/hero-banner.svg" alt="Live Voice Gateway Hero Banner" width="100%" />
+
+<br />
 
 [![CI](https://github.com/xingmengyingtong7/live-voice-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/xingmengyingtong7/live-voice-gateway/actions/workflows/ci.yml)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.1.0-orange.svg)](https://github.com/xingmengyingtong7/live-voice-gateway/releases)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-ff8fb8?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-fb7185?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/badge/version-v0.1.0-c084fc?style=flat-square)](https://github.com/xingmengyingtong7/live-voice-gateway/releases)
 
-[中文](#中文) | [English](#english)
+**基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关**
 
 <br />
 
@@ -20,11 +26,12 @@
 ---
 
 <a id="中文"></a>
-## 中文
 
 **Live Voice Gateway** 是一个面向对话式 AI 的低延迟全双工实时语音通话网关。内置自包含的浏览器 WebAudio `AudioWorklet` 客户端与 Node.js WebSocket 网关，支持随时语音打断（Barge-in）、可插拔 STT / LLM / TTS 适配器（兼容 OpenAI 接口、SenseVoice 本地识别与 Breeze 音色克隆），并提供解耦的记忆回流 Webhook 协议。
 
-### 架构概览
+<br />
+
+<img src="assets/sec-arch.svg" alt="ARCHITECTURE | 架构概览" width="100%" />
 
 ```text
 浏览器端 (web-client/)                      Node.js 网关 (gateway/)
@@ -38,9 +45,12 @@
                                                     └─► 轮后提交钩子 (POST /voice/commit)
 ```
 
-### 快速开始
+<br />
 
-#### 1. 安装依赖
+<a id="quickstart"></a>
+<img src="assets/sec-quickstart.svg" alt="QUICKSTART | 快速开始" width="100%" />
+
+### 1. 安装依赖
 
 环境要求：**Node.js >= 22**（已在 Node 24 下验证）。
 
@@ -51,7 +61,7 @@ npm install
 cp .env.example .env
 ```
 
-#### 2. 离线 Mock 模式启动（零外部依赖演示）
+### 2. 离线 Mock 模式启动（零外部依赖演示）
 
 ```bash
 npm run start:mock
@@ -59,32 +69,31 @@ npm run start:mock
 
 在浏览器打开 **`http://127.0.0.1:18765/`**，点击 **Start Call** 并授权麦克风即可开箱即测。
 
-#### 3. 接入真实模型
+<br />
 
-编辑 `.env` 配置所需的模型适配器：
+<img src="assets/sec-providers.svg" alt="PROVIDERS | 模型接入" width="100%" />
 
-- **LLM（`LLM_PROVIDER`）**：
-  - `openai`（默认）：标准 OpenAI 兼容 `/chat/completions` SSE 流式接口（`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`）；可选配置 `VOICE_HOOK_COMMIT_URL` 接收轮后记忆提交回调。
-  - `webhook`：将单轮回复生成与记忆召回委托给外部 `POST /voice/turn` 和 `POST /voice/commit` 接口（协议规范见 [docs/voice-memory-hook.md](docs/voice-memory-hook.md)）。
-  - `mock`：离线模拟回复。
-  - 编程式扩展：使用 `gateway/providers/index.mjs` 导出的 `registerLlmProvider(name, factory)` 注册自定义适配器。
-- **STT（`STT_PROVIDER` / `STT_MODE`）**：
-  - `generic` + `STT_MODE=openai`：向 `<STT_BASE_URL>/audio/transcriptions` 发送 WAV multipart 请求（兼容 OpenAI Whisper、Faster-Whisper 等）。
-  - `sensevoice-stdio`：通过标准输入/输出 JSON 行启动本地 Python ASR 进程（`STT_PYTHON`、`STT_SCRIPT`）。
-- **TTS（`TTS_PROVIDER` / `TTS_MODE`）**：
-  - `generic` + `TTS_MODE=http` 或 `ws`：流式接收 WAV 或原始 PCM16LE 音频并归一化为 24 kHz 单声道。
-  - `breeze`：面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`）。
+编辑 `.env` 配置所需的模型适配器，然后使用 `npm start` 启动网关：
 
-启动网关：
+| 模块 | 模式 / Provider | 说明与关键配置 |
+|---|---|---|
+| **LLM** (`LLM_PROVIDER`) | `openai`（默认） | 标准 OpenAI 兼容 `/chat/completions` SSE 流式接口（`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`）；可选 `VOICE_HOOK_COMMIT_URL` 接收轮后记忆回调 |
+| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` | 委托给外部 `POST /voice/turn` 与 `POST /voice/commit`（见 [docs/voice-memory-hook.md](docs/voice-memory-hook.md)），或使用 `registerLlmProvider()` 注册自定义适配器 |
+| **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | 向 `<STT_BASE_URL>/audio/transcriptions` 发送 WAV multipart 请求（兼容 OpenAI Whisper、Faster-Whisper 等） |
+| **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | 通过标准输入/输出 JSON 行启动本地 Python ASR 进程（`STT_PYTHON`、`STT_SCRIPT`） |
+| **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | 流式接收 WAV 或原始 PCM16LE 音频并归一化为 24 kHz 单声道 |
+| **TTS** (`TTS_PROVIDER`) | `breeze` | 面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`） |
 
-```bash
-npm start
-```
+<br />
 
-### 目录结构
+<img src="assets/sec-structure.svg" alt="STRUCTURE | 目录结构" width="100%" />
+
+<details>
+<summary><b>展开查看完整仓库目录结构</b></summary>
 
 ```text
 live-voice-gateway/
+├── assets/                     # README 粉嫩系视觉头图与分节 SVG
 ├── gateway/
 │   ├── server.mjs              # HTTP 静态服务 + WebSocket (/voice) + /health
 │   ├── config.mjs              # 环境变量加载与校验
@@ -117,9 +126,12 @@ live-voice-gateway/
 └── package.json
 ```
 
+</details>
+
 ---
 
 <a id="english"></a>
+
 ## English
 
 A low-latency, full-duplex real-time voice call gateway built with Node.js, WebSockets, and WebAudio `AudioWorklet`. Supports barge-in (interruption), pluggable STT / LLM / TTS providers (including Breeze TTS, SenseVoice stdio ASR, and OpenAI-compatible APIs), and a decoupled memory/lifecycle webhook protocol.
