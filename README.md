@@ -10,10 +10,10 @@
 
 <br />
 
-[![CI](https://github.com/xingmengyingtong7/live-voice-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/xingmengyingtong7/live-voice-gateway/actions/workflows/ci.yml)
+[![CI](https://github.com/Xm-Yt/live-voice-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Xm-Yt/live-voice-gateway/actions/workflows/ci.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-ff8fb8?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-fb7185?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.1.0-c084fc?style=flat-square)](https://github.com/xingmengyingtong7/live-voice-gateway/releases)
+[![Release](https://img.shields.io/badge/version-v0.1.0-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
 
 **基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关**
 
@@ -55,7 +55,7 @@
 环境要求：**Node.js >= 22**（已在 Node 24 下验证）。
 
 ```bash
-git clone https://github.com/xingmengyingtong7/live-voice-gateway.git
+git clone https://github.com/Xm-Yt/live-voice-gateway.git
 cd live-voice-gateway
 npm install
 cp .env.example .env
@@ -141,7 +141,7 @@ A low-latency, full-duplex real-time voice call gateway built with Node.js, WebS
 Requires **Node.js >= 22** (tested on Node 24).
 
 ```bash
-git clone https://github.com/xingmengyingtong7/live-voice-gateway.git
+git clone https://github.com/Xm-Yt/live-voice-gateway.git
 cd live-voice-gateway
 npm install
 cp .env.example .env
@@ -162,4 +162,4 @@ For production provider setup (`openai`, `webhook`, `sensevoice-stdio`, `breeze`
 
 ### Related Project / 相关项目
 
-- [Memory River (记忆长河)](https://github.com/xingmengyingtong7/memory-river) — 轻量级带生命周期管理的对话式 AI 经历记忆与上下文拼装引擎 / Lightweight, lifecycle-aware episodic memory and context-composition engine for conversational AI.
+- [Memory River (记忆长河)](https://github.com/Xm-Yt/memory-river) — 轻量级带生命周期管理的对话式 AI 经历记忆与上下文拼装引擎 / Lightweight, lifecycle-aware episodic memory and context-composition engine for conversational AI.

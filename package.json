@@ -3,12 +3,12 @@
   "version": "0.1.0",
   "description": "Low-latency full-duplex real-time voice call gateway with WebAudio AudioWorklet client, pluggable STT/LLM/TTS providers, and memory lifecycle hooks.",
   "license": "MIT",
-  "author": "xingmengyingtong7",
+  "author": "Xm-Yt",
   "repository": {
     "type": "git",
-    "url": "https://github.com/xingmengyingtong7/live-voice-gateway.git"
+    "url": "https://github.com/Xm-Yt/live-voice-gateway.git"
   },
-  "homepage": "https://github.com/xingmengyingtong7/live-voice-gateway#readme",
+  "homepage": "https://github.com/Xm-Yt/live-voice-gateway#readme",
   "type": "module",
   "engines": {
     "node": ">=22"
