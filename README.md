@@ -1,101 +1,116 @@
+<div align="center">
+
 # Live Voice Gateway
 
-A low-latency, full-duplex real-time voice call gateway built with Node.js, WebSockets, and WebAudio `AudioWorklet`. Supports barge-in (interruption), pluggable STT / LLM / TTS providers (including Breeze TTS and OpenAI-compatible APIs), and a decoupled memory/lifecycle webhook protocol.
+**基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关**
 
-一个基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关。支持随时打断（Barge-in）、可插拔 STT / LLM / TTS 适配器（兼容 OpenAI 接口与 Breeze 音色克隆），并提供解耦的记忆回流 Webhook 协议。
+[![CI](https://github.com/xingmengyingtong7/live-voice-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/xingmengyingtong7/live-voice-gateway/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/badge/version-v0.1.0-orange.svg)](https://github.com/xingmengyingtong7/live-voice-gateway/releases)
+
+[中文](#中文) | [English](#english)
+
+<br />
+
+<img src="docs/preview.png" alt="Live Voice Gateway Web Client Preview" width="760" />
+
+</div>
 
 ---
 
-## Architecture / 架构概览
+<a id="中文"></a>
+## 中文
+
+**Live Voice Gateway** 是一个面向对话式 AI 的低延迟全双工实时语音通话网关。内置自包含的浏览器 WebAudio `AudioWorklet` 客户端与 Node.js WebSocket 网关，支持随时语音打断（Barge-in）、可插拔 STT / LLM / TTS 适配器（兼容 OpenAI 接口、SenseVoice 本地识别与 Breeze 音色克隆），并提供解耦的记忆回流 Webhook 协议。
+
+### 架构概览
 
 ```text
-Browser (web-client/)                      Node.js Gateway (gateway/)
-─────────────────────                      ──────────────────────────
-Mic (48 kHz) ─► AudioWorklet               WebSocket (/voice)
-  ├─ Downsample 16 kHz PCM16LE (20 ms) ──►   ├─ Server VAD + Barge-in
-  ├─ Local VAD (instant playback stop)       ├─ STT (mock / OpenAI Whisper / SenseVoice stdio)
-  └─ Playback 24 kHz ─► 48 kHz + De-click ◄──├─ LLM (OpenAI SSE / Webhook / Custom / mock)
-                                             ├─ Streaming Sentence Segmenter (strips Markdown)
-                                             └─ TTS Pipeline (mock / HTTP / WS / Breeze Clone)
-                                                    └─► Commit Hook (POST /voice/commit)
+浏览器端 (web-client/)                      Node.js 网关 (gateway/)
+──────────────────────                      ──────────────────────────
+麦克风 (48 kHz) ─► AudioWorklet             WebSocket (/voice)
+  ├─ 降采样 16 kHz PCM16LE (20 ms) ──────►   ├─ 服务端 VAD + 打断检测 (Barge-in)
+  ├─ 本地 VAD（毫秒级停止播放）               ├─ STT（mock / OpenAI Whisper / SenseVoice stdio）
+  └─ 播放 24 kHz ─► 48 kHz + 去爆音 ◄──────├─ LLM（OpenAI SSE / Webhook / Custom / mock）
+                                             ├─ 流式分句器（自动剥离 Markdown）
+                                             └─ TTS 管线（mock / HTTP / WS / Breeze Clone）
+                                                    └─► 轮后提交钩子 (POST /voice/commit)
 ```
 
----
+### 快速开始
 
-## Quick Start / 快速开始
+#### 1. 安装依赖
 
-### 1. Install Dependencies / 安装依赖
-
-Requires **Node.js >= 22** (tested on Node 24).
+环境要求：**Node.js >= 22**（已在 Node 24 下验证）。
 
 ```bash
+git clone https://github.com/xingmengyingtong7/live-voice-gateway.git
+cd live-voice-gateway
 npm install
 cp .env.example .env
 ```
 
-### 2. Start in Mock Mode (Zero-Dependency Demo) / 离线 Mock 模式启动
+#### 2. 离线 Mock 模式启动（零外部依赖演示）
 
 ```bash
 npm run start:mock
 ```
 
-Open **`http://127.0.0.1:18765/`** in a modern browser (Chrome / Edge / Firefox), click **Start Call**, grant microphone permission, and speak.
+在浏览器打开 **`http://127.0.0.1:18765/`**，点击 **Start Call** 并授权麦克风即可开箱即测。
 
-在浏览器打开 `http://127.0.0.1:18765/`，点击 **Start Call** 并授权麦克风即可开箱即测。
+#### 3. 接入真实模型
 
-### 3. Production / Real Providers / 接入真实模型
+编辑 `.env` 配置所需的模型适配器：
 
-Edit `.env` to configure your providers:
+- **LLM（`LLM_PROVIDER`）**：
+  - `openai`（默认）：标准 OpenAI 兼容 `/chat/completions` SSE 流式接口（`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`）；可选配置 `VOICE_HOOK_COMMIT_URL` 接收轮后记忆提交回调。
+  - `webhook`：将单轮回复生成与记忆召回委托给外部 `POST /voice/turn` 和 `POST /voice/commit` 接口（协议规范见 [docs/voice-memory-hook.md](docs/voice-memory-hook.md)）。
+  - `mock`：离线模拟回复。
+  - 编程式扩展：使用 `gateway/providers/index.mjs` 导出的 `registerLlmProvider(name, factory)` 注册自定义适配器。
+- **STT（`STT_PROVIDER` / `STT_MODE`）**：
+  - `generic` + `STT_MODE=openai`：向 `<STT_BASE_URL>/audio/transcriptions` 发送 WAV multipart 请求（兼容 OpenAI Whisper、Faster-Whisper 等）。
+  - `sensevoice-stdio`：通过标准输入/输出 JSON 行启动本地 Python ASR 进程（`STT_PYTHON`、`STT_SCRIPT`）。
+- **TTS（`TTS_PROVIDER` / `TTS_MODE`）**：
+  - `generic` + `TTS_MODE=http` 或 `ws`：流式接收 WAV 或原始 PCM16LE 音频并归一化为 24 kHz 单声道。
+  - `breeze`：面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`）。
 
-- **LLM (`LLM_PROVIDER`)**:
-  - `openai` (default): Standard OpenAI-compatible `/chat/completions` SSE streaming (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`). Optionally set `VOICE_HOOK_COMMIT_URL` to receive post-turn commit callbacks.
-  - `webhook`: Delegates turn generation & memory recall to external `POST /voice/turn` and `POST /voice/commit` endpoints (see [docs/voice-memory-hook.md](docs/voice-memory-hook.md)).
-  - `mock`: Offline mock responder.
-  - Programmatic: Use `registerLlmProvider(name, factory)` from `gateway/providers/index.mjs`.
-- **STT (`STT_PROVIDER` / `STT_MODE`)**:
-  - `generic` + `STT_MODE=openai`: Sends WAV multipart to `<STT_BASE_URL>/audio/transcriptions` (works with OpenAI Whisper, Faster-Whisper, etc.).
-  - `sensevoice-stdio`: Spawns a local Python ASR worker over stdin/stdout JSON lines (`STT_PYTHON`, `STT_SCRIPT`).
-- **TTS (`TTS_PROVIDER` / `TTS_MODE`)**:
-  - `generic` + `TTS_MODE=http` or `ws`: Streams WAV or raw PCM16LE and normalizes to 24 kHz mono.
-  - `breeze`: Multipart HTTP streaming adapter for Breeze / voice-clone servers (`BREEZE_URL`, `BREEZE_VOICE`).
-
-Start the gateway:
+启动网关：
 
 ```bash
 npm start
 ```
 
----
-
-## Project Structure / 目录结构
+### 目录结构
 
 ```text
 live-voice-gateway/
 ├── gateway/
-│   ├── server.mjs              # HTTP static server + WebSocket (/voice) + /health
-│   ├── config.mjs              # Environment variable loader & validator
-│   ├── session.mjs             # Full-duplex session state machine & barge-in
-│   ├── manager.mjs             # Optional on-demand child process & WS ticket manager
-│   ├── history.mjs             # Sliding-window short-term conversation history
-│   ├── provider-error.mjs      # Structured error kinds & user hints
+│   ├── server.mjs              # HTTP 静态服务 + WebSocket (/voice) + /health
+│   ├── config.mjs              # 环境变量加载与校验
+│   ├── session.mjs             # 全双工会话状态机与 Barge-in 打断
+│   ├── manager.mjs             # 可选按需子进程管理与 WS Ticket 鉴权
+│   ├── history.mjs             # 滑动窗口短期对话历史
+│   ├── provider-error.mjs      # 结构化错误分类与用户提示
 │   ├── audio/
-│   │   ├── dsp.mjs             # 2nd-order Butterworth Biquad filter
-│   │   ├── normalizer.mjs      # Streaming WAV/PCM16LE normalizer & resampler
-│   │   ├── segmenter.mjs       # Markdown-stripping streaming sentence segmenter
-│   │   └── vad.mjs             # Energy-based VAD with pre-roll & barge-in
+│   │   ├── dsp.mjs             # 二阶 Butterworth 双二阶滤波器
+│   │   ├── normalizer.mjs      # 流式 WAV/PCM16LE 归一化与重采样
+│   │   ├── segmenter.mjs       # 剥离 Markdown 的流式分句器
+│   │   └── vad.mjs             # 基于能量的 VAD（含 pre-roll 与打断）
 │   └── providers/
-│       ├── index.mjs           # Provider registry & STT/TTS orchestration
-│       ├── llm.mjs             # Pluggable LLM (OpenAI / Webhook / Mock / Custom)
-│       ├── breeze.mjs          # Breeze voice-clone HTTP adapter
-│       ├── sensevoice-stdio.mjs# Local Python stdio ASR worker adapter
-│       ├── tts-pipeline.mjs    # Bounded-prefetch ordered TTS queue
-│       └── tts-request.mjs     # JSON body template mapper
+│       ├── index.mjs           # 适配器注册表与 STT/TTS 编排
+│       ├── llm.mjs             # 可插拔 LLM（OpenAI / Webhook / Mock / Custom）
+│       ├── breeze.mjs          # Breeze 音色克隆 HTTP 适配器
+│       ├── sensevoice-stdio.mjs# 本地 Python stdio ASR 适配器
+│       ├── tts-pipeline.mjs    # 有界预取、保序输出的 TTS 队列
+│       └── tts-request.mjs     # JSON 请求体模板映射
 ├── web-client/
-│   ├── index.html              # Minimal ready-to-use browser test UI
-│   ├── voice-call.js           # WebSocket & WebAudio state machine
-│   └── voice-call-worklet.js   # Self-contained 48k↔16k/24k AudioWorkletProcessor
+│   ├── index.html              # 开箱即用的极简浏览器测试界面
+│   ├── voice-call.js           # WebSocket 与 WebAudio 状态机
+│   └── voice-call-worklet.js   # 自包含 48k↔16k/24k AudioWorkletProcessor
 ├── docs/
-│   └── voice-memory-hook.md    # /voice/turn & /voice/commit webhook protocol spec
+│   ├── preview.png             # Web 客户端界面预览
+│   └── voice-memory-hook.md    # /voice/turn 与 /voice/commit Webhook 协议规范
 ├── .env.example
 ├── .gitignore
 ├── LICENSE
@@ -104,12 +119,35 @@ live-voice-gateway/
 
 ---
 
-## License
+<a id="english"></a>
+## English
+
+A low-latency, full-duplex real-time voice call gateway built with Node.js, WebSockets, and WebAudio `AudioWorklet`. Supports barge-in (interruption), pluggable STT / LLM / TTS providers (including Breeze TTS, SenseVoice stdio ASR, and OpenAI-compatible APIs), and a decoupled memory/lifecycle webhook protocol.
+
+### Quick Start
+
+Requires **Node.js >= 22** (tested on Node 24).
+
+```bash
+git clone https://github.com/xingmengyingtong7/live-voice-gateway.git
+cd live-voice-gateway
+npm install
+cp .env.example .env
+npm run start:mock
+```
+
+Open **`http://127.0.0.1:18765/`** in a modern browser (Chrome / Edge / Firefox), click **Start Call**, grant microphone permission, and speak.
+
+For production provider setup (`openai`, `webhook`, `sensevoice-stdio`, `breeze`) and webhook specs, see [docs/voice-memory-hook.md](docs/voice-memory-hook.md).
+
+---
+
+### 开源协议 / License
 
 [MIT](LICENSE)
 
 ---
 
-## Related Project / 相关项目
+### Related Project / 相关项目
 
-- [Memory River (记忆长河)](https://github.com/xingmengyingtong7/memory-river) — Lightweight, lifecycle-aware episodic memory and context-composition engine for conversational AI / 轻量级带生命周期管理的对话式 AI 经历记忆与上下文拼装引擎。
+- [Memory River (记忆长河)](https://github.com/xingmengyingtong7/memory-river) — 轻量级带生命周期管理的对话式 AI 经历记忆与上下文拼装引擎 / Lightweight, lifecycle-aware episodic memory and context-composition engine for conversational AI.
