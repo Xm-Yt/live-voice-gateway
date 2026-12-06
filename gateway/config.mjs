@@ -177,37 +177,80 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
     };
   }
 
-  if (name === 'stt' && !forceMock && choice(env, 'STT_PROVIDER', ['generic', 'sensevoice-stdio']) === 'sensevoice-stdio') {
-    return {
-      mode: 'stdio',
-      provider: 'sensevoice-stdio',
-      python: executablePath(env, 'STT_PYTHON'),
-      script: executablePath(env, 'STT_SCRIPT'),
-      modelDir: env.STT_MODEL_DIR?.trim() || '',
-      readyTimeoutMs: number(env, 'STT_READY_TIMEOUT_MS', 15000, 100, 180000),
-      timeoutMs: number(env, 'STT_TIMEOUT_MS', spec.timeout, 100, 180000),
-    };
+  if (name === 'stt' && !forceMock) {
+    const sttProvider = choice(env, 'STT_PROVIDER', ['generic', 'sensevoice-stdio', 'openai']);
+    if (sttProvider === 'sensevoice-stdio') {
+      return {
+        mode: 'stdio',
+        provider: 'sensevoice-stdio',
+        python: executablePath(env, 'STT_PYTHON'),
+        script: executablePath(env, 'STT_SCRIPT'),
+        modelDir: env.STT_MODEL_DIR?.trim() || '',
+        readyTimeoutMs: number(env, 'STT_READY_TIMEOUT_MS', 15000, 100, 180000),
+        timeoutMs: number(env, 'STT_TIMEOUT_MS', spec.timeout, 100, 180000),
+      };
+    }
+    if (sttProvider === 'openai') {
+      const apiKey = env.STT_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || env.LLM_API_KEY?.trim();
+      if (!apiKey) throw new ConfigError('Missing STT_API_KEY (or OPENAI_API_KEY / LLM_API_KEY)');
+      const baseFallback = env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1';
+      return {
+        mode: 'openai',
+        provider: 'openai',
+        timeoutMs: number(env, 'STT_TIMEOUT_MS', spec.timeout, 100, 180000),
+        key: apiKey,
+        url: endpoint(env, 'STT_BASE_URL', baseFallback, ['http:', 'https:'], '/audio/transcriptions'),
+        model: env.STT_MODEL?.trim() || 'whisper-1',
+        language: env.STT_LANGUAGE?.trim() || undefined,
+      };
+    }
   }
 
-  if (name === 'tts' && !forceMock && choice(env, 'TTS_PROVIDER', ['generic', 'breeze']) === 'breeze') {
-    const voice = env.BREEZE_VOICE?.trim();
-    if (!voice) throw new ConfigError('Missing BREEZE_VOICE (registered Breeze voice ID)');
-    const seed = Number(env.BREEZE_SEED?.trim() || '13');
-    const cfgScale = Number(env.BREEZE_CFG_SCALE?.trim() || '1.4');
-    const firstMinLetters = env.TTS_FIRST_MIN_LETTERS?.trim()
-      ? number(env, 'TTS_FIRST_MIN_LETTERS', 8, 4, 30)
-      : null;
-    return {
-      mode: 'http',
-      provider: 'breeze',
-      url: endpoint(env, 'BREEZE_URL', 'http://127.0.0.1:8080', ['http:', 'https:'], '/v1/audio/speech'),
-      voice,
-      seed: Number.isFinite(seed) ? Math.trunc(seed) : 13,
-      cfgScale: Number.isFinite(cfgScale) ? cfgScale : undefined,
-      timeoutMs: number(env, 'BREEZE_TIMEOUT_MS', 480000, 0, 2147483647) || 480000,
-      prefetch: number(env, 'TTS_PREFETCH', 2, 1, 4),
-      firstMinLetters,
-    };
+  if (name === 'tts' && !forceMock) {
+    const ttsProvider = choice(env, 'TTS_PROVIDER', ['generic', 'breeze', 'openai']);
+    if (ttsProvider === 'breeze') {
+      const voice = env.BREEZE_VOICE?.trim();
+      if (!voice) throw new ConfigError('Missing BREEZE_VOICE (registered Breeze voice ID)');
+      const seed = Number(env.BREEZE_SEED?.trim() || '13');
+      const cfgScale = Number(env.BREEZE_CFG_SCALE?.trim() || '1.4');
+      const firstMinLetters = env.TTS_FIRST_MIN_LETTERS?.trim()
+        ? number(env, 'TTS_FIRST_MIN_LETTERS', 8, 4, 30)
+        : null;
+      return {
+        mode: 'http',
+        provider: 'breeze',
+        url: endpoint(env, 'BREEZE_URL', 'http://127.0.0.1:8080', ['http:', 'https:'], '/v1/audio/speech'),
+        voice,
+        seed: Number.isFinite(seed) ? Math.trunc(seed) : 13,
+        cfgScale: Number.isFinite(cfgScale) ? cfgScale : undefined,
+        timeoutMs: number(env, 'BREEZE_TIMEOUT_MS', 480000, 0, 2147483647) || 480000,
+        prefetch: number(env, 'TTS_PREFETCH', 2, 1, 4),
+        firstMinLetters,
+      };
+    }
+    if (ttsProvider === 'openai') {
+      const apiKey = env.TTS_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || env.LLM_API_KEY?.trim();
+      if (!apiKey) throw new ConfigError('Missing TTS_API_KEY (or OPENAI_API_KEY / LLM_API_KEY)');
+      const baseFallback = env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1';
+      const firstMinLetters = env.TTS_FIRST_MIN_LETTERS?.trim()
+        ? number(env, 'TTS_FIRST_MIN_LETTERS', 8, 4, 30)
+        : null;
+      return {
+        mode: 'http',
+        provider: 'openai',
+        timeoutMs: number(env, 'TTS_TIMEOUT_MS', spec.timeout, 100, 180000),
+        key: apiKey,
+        url: endpoint(env, 'TTS_BASE_URL', baseFallback, ['http:', 'https:'], '/audio/speech'),
+        model: env.TTS_MODEL?.trim() || 'gpt-4o-mini-tts',
+        voice: env.TTS_VOICE?.trim() || 'alloy',
+        inputFormat: 'auto',
+        pcmRate: 24000,
+        pcmChannels: 1,
+        prefetch: number(env, 'TTS_PREFETCH', 1, 1, 4),
+        firstMinLetters,
+        httpMode: choice(env, 'TTS_HTTP_MODE', ['stream', 'sentence']),
+      };
+    }
   }
 
   const mode = forceMock ? 'mock' : choice(env, `${prefix}_MODE`, spec.modes);

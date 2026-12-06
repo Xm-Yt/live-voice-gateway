@@ -2,17 +2,21 @@ import { on, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { AudioFormatError, normalizeAudio } from '../audio/normalizer.mjs';
-import { INPUT_RATE, OUTPUT_RATE } from '../audio/vad.mjs';
+import { OUTPUT_RATE } from '../audio/vad.mjs';
 import { ProviderError } from '../provider-error.mjs';
 import { breezeCloneSpeech } from './breeze.mjs';
 import { createLlmProvider } from './llm.mjs';
+import { openaiTranscribe } from './openai-stt.mjs';
+import { openaiSpeech } from './openai-tts.mjs';
 import { SenseVoiceStt } from './sensevoice-stdio.mjs';
 import { ttsRequest } from './tts-request.mjs';
+import { wavFromPcm } from './wav.mjs';
 
 export { ProviderError, providerHint } from '../provider-error.mjs';
 export { registerLlmProvider } from './llm.mjs';
+export { wavFromPcm } from './wav.mjs';
 
-const stageSignal = (signal, ms) => AbortSignal.any([signal, AbortSignal.timeout(ms)]);
+const stageSignal = (signal, ms) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
 const authHeaders = (key) => (key ? { Authorization: `Bearer ${key}` } : {});
 
 function requestFailure(error, signal) {
@@ -33,37 +37,13 @@ async function* withDeadline(config, signal, stream) {
   }
 }
 
-export function wavFromPcm(pcm, rate = INPUT_RATE) {
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + pcm.length, 4);
-  header.write('WAVEfmt ', 8);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20);
-  header.writeUInt16LE(1, 22);
-  header.writeUInt32LE(rate, 24);
-  header.writeUInt32LE(rate * 2, 28);
-  header.writeUInt16LE(2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write('data', 36);
-  header.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([header, pcm]);
-}
-
-async function post(url, body, headers, signal) {
-  const response = await fetch(url, { method: 'POST', body, headers, signal, redirect: 'error' });
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new ProviderError('http', response.status);
-  }
-  if (!response.body) throw new ProviderError('empty');
-  return response;
-}
-
 async function transcribe(config, pcm, signal, onFirstByte) {
   if (config.mode === 'mock') {
     await delay(65, undefined, { signal });
     return 'Hello, this is a live voice gateway test.';
+  }
+  if (config.provider === 'openai') {
+    return openaiTranscribe(config, pcm, signal, onFirstByte);
   }
 
   const form = new FormData();
@@ -92,6 +72,16 @@ async function transcribe(config, pcm, signal, onFirstByte) {
   } catch (error) {
     throw requestFailure(error, limited);
   }
+}
+
+async function post(url, body, headers, signal) {
+  const response = await fetch(url, { method: 'POST', body, headers, signal, redirect: 'error' });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new ProviderError('http', response.status);
+  }
+  if (!response.body) throw new ProviderError('empty');
+  return response;
 }
 
 async function* mockSpeech(text, signal) {
@@ -237,6 +227,11 @@ async function* synthesize(config, text, signal, observe) {
     } catch (error) {
       throw requestFailure(error, signal);
     }
+    return;
+  }
+  if (config.provider === 'openai') {
+    if (!text.trim()) return;
+    yield* withDeadline(config, signal, (limited) => normalizedSpeech(config, openaiSpeech, text, limited, observe));
     return;
   }
   const request = ttsRequest(config, text);

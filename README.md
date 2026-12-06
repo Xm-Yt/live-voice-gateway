@@ -69,7 +69,22 @@ npm run start:mock
 
 在浏览器打开 **`http://127.0.0.1:18765/`**，点击 **Start Call** 并授权麦克风即可开箱即测。
 
-### 3. 常见问题与排障
+### 3. 3 分钟真语音上手（OpenAI / SiliconFlow / Groq 兼容接口）
+
+无需本机安装 SenseVoice 或 Breeze，只需一个 OpenAI 兼容 API Key 即可启动全链路真语音通话：
+
+```env
+STT_PROVIDER=openai
+LLM_PROVIDER=openai
+LLM_MODE=openai
+TTS_PROVIDER=openai
+OPENAI_API_KEY=your-api-key
+# 可选：切换 SiliconFlow / Groq 等兼容网关时设置 OPENAI_BASE_URL 或各阶段 *_BASE_URL
+```
+
+执行 `npm start` 后打开 `http://127.0.0.1:18765/` 即可开始真实语音对话。
+
+### 4. 常见问题与排障
 
 - **非 `localhost` 访问无法获取麦克风权限**：现代浏览器的 `AudioWorklet` 与 `getUserMedia` 仅在安全上下文（`https://` 或 `http://localhost` / `http://127.0.0.1`）下可用；局域网或公网部署请通过反向代理启用 HTTPS（并对应使用 `wss://`）。
 - **跨域前端连接 `/voice` 被拒绝（403）**：在 `.env` 中将前端 Origin 加入 `VOICE_ALLOWED_ORIGINS`（逗号分隔）；若开启了 `VOICE_WS_SECRET`，客户端需携带有效 HMAC Ticket（`?ticket=...`）。
@@ -85,8 +100,10 @@ npm run start:mock
 |---|---|---|
 | **LLM** (`LLM_PROVIDER`) | `openai`（默认） | 标准 OpenAI 兼容 `/chat/completions` SSE 流式接口（`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`）；可选 `VOICE_HOOK_COMMIT_URL` 接收轮后记忆回调 |
 | **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` | 委托给外部 `POST /voice/turn` 与 `POST /voice/commit`（见 [docs/voice-memory-hook.md](docs/voice-memory-hook.md)），或使用 `registerLlmProvider()` 注册自定义适配器 |
-| **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | 向 `<STT_BASE_URL>/audio/transcriptions` 发送 WAV multipart 请求（兼容 OpenAI Whisper、Faster-Whisper 等） |
+| **STT** (`STT_PROVIDER`) | `openai` | 直接调用 OpenAI 兼容 `/audio/transcriptions`（支持 `STT_API_KEY` 回退 `OPENAI_API_KEY` / `LLM_API_KEY`，默认 `whisper-1`） |
+| **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | 向 `<STT_BASE_URL>/audio/transcriptions` 发送 WAV multipart 请求（兼容 Faster-Whisper 等） |
 | **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | 通过标准输入/输出 JSON 行启动本地 Python ASR 进程（`STT_PYTHON`、`STT_SCRIPT`） |
+| **TTS** (`TTS_PROVIDER`) | `openai` | 直接调用 OpenAI 兼容 `/audio/speech`（WAV 响应自动归一化为 24 kHz 单声道，默认 `gpt-4o-mini-tts` / `alloy`） |
 | **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | 流式接收 WAV 或原始 PCM16LE 音频并归一化为 24 kHz 单声道 |
 | **TTS** (`TTS_PROVIDER`) | `breeze` | 面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`） |
 
@@ -169,6 +186,21 @@ npm run start:mock
 
 Open **`http://127.0.0.1:18765/`** in a modern browser (Chrome / Edge / Firefox), click **Start Call**, grant microphone permission, and speak.
 
+### 3-Minute Real Voice Quickstart (OpenAI / Compatible APIs)
+
+No local SenseVoice or Breeze setup required—use any OpenAI, SiliconFlow, or Groq compatible API key:
+
+```env
+STT_PROVIDER=openai
+LLM_PROVIDER=openai
+LLM_MODE=openai
+TTS_PROVIDER=openai
+OPENAI_API_KEY=your-api-key
+# Optional: set OPENAI_BASE_URL (or STT_BASE_URL / LLM_BASE_URL / TTS_BASE_URL) for compatible endpoints
+```
+
+Run `npm start` and open `http://127.0.0.1:18765/` to start a real voice call.
+
 ### Providers
 
 Configure `.env` and start with `npm start`:
@@ -177,8 +209,10 @@ Configure `.env` and start with `npm start`:
 |---|---|---|
 | **LLM** (`LLM_PROVIDER`) | `openai` (default) | OpenAI-compatible `/chat/completions` SSE (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`); optional `VOICE_HOOK_COMMIT_URL` for post-turn memory commit |
 | **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` | Delegates to external `POST /voice/turn` & `POST /voice/commit` (see [docs/voice-memory-hook.md](docs/voice-memory-hook.md)) or `registerLlmProvider()` |
-| **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | Multipart WAV upload to `<STT_BASE_URL>/audio/transcriptions` (OpenAI Whisper, Faster-Whisper, etc.) |
+| **STT** (`STT_PROVIDER`) | `openai` | OpenAI-compatible `/audio/transcriptions` (`STT_API_KEY` falls back to `OPENAI_API_KEY` / `LLM_API_KEY`; default `whisper-1`) |
+| **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | Multipart WAV upload to `<STT_BASE_URL>/audio/transcriptions` (Faster-Whisper, etc.) |
 | **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | Spawns local Python ASR worker over JSON lines (`STT_PYTHON`, `STT_SCRIPT`, `STT_MODEL_DIR`) |
+| **TTS** (`TTS_PROVIDER`) | `openai` | OpenAI-compatible `/audio/speech` (WAV output normalized to 24 kHz mono; default `gpt-4o-mini-tts` / `alloy`) |
 | **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | Streams WAV or raw PCM16LE normalized to 24 kHz mono |
 | **TTS** (`TTS_PROVIDER`) | `breeze` | Multipart HTTP streaming adapter for Breeze / voice-clone services (`BREEZE_URL`, `BREEZE_VOICE`) |
 
