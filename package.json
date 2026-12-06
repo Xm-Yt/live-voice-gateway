@@ -1,6 +1,6 @@
 {
   "name": "live-voice-gateway",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Low-latency full-duplex real-time voice call gateway with WebAudio AudioWorklet client, pluggable STT/LLM/TTS providers, and memory lifecycle hooks.",
   "license": "MIT",
   "author": "Xm-Yt",
@@ -16,7 +16,9 @@
   "scripts": {
     "start": "node gateway/server.mjs",
     "start:mock": "node gateway/server.mjs --mock",
-    "check:syntax": "node --check gateway/server.mjs"
+    "check:syntax": "node scripts/check-syntax.mjs",
+    "sanitize-check": "node scripts/sanitize-check.mjs",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "ws": "^8.18.0"

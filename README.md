@@ -13,7 +13,7 @@
 [![CI](https://github.com/Xm-Yt/live-voice-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Xm-Yt/live-voice-gateway/actions/workflows/ci.yml)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-ff8fb8?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-fb7185?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.1.0-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
+[![Release](https://img.shields.io/badge/version-v0.2.0-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
 
 **基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关**
 
@@ -69,6 +69,12 @@ npm run start:mock
 
 在浏览器打开 **`http://127.0.0.1:18765/`**，点击 **Start Call** 并授权麦克风即可开箱即测。
 
+### 3. 常见问题与排障
+
+- **非 `localhost` 访问无法获取麦克风权限**：现代浏览器的 `AudioWorklet` 与 `getUserMedia` 仅在安全上下文（`https://` 或 `http://localhost` / `http://127.0.0.1`）下可用；局域网或公网部署请通过反向代理启用 HTTPS（并对应使用 `wss://`）。
+- **跨域前端连接 `/voice` 被拒绝（403）**：在 `.env` 中将前端 Origin 加入 `VOICE_ALLOWED_ORIGINS`（逗号分隔）；若开启了 `VOICE_WS_SECRET`，客户端需携带有效 HMAC Ticket（`?ticket=...`）。
+- **端口冲突或本地校验**：可通过 `PORT` 与 `HOST` 调整监听地址；开发或提交前可运行 `npm test` 与 `npm run sanitize-check` 进行离线自检。
+
 <br />
 
 <img src="assets/sec-providers.svg" alt="PROVIDERS | 模型接入" width="100%" />
@@ -120,8 +126,16 @@ live-voice-gateway/
 ├── docs/
 │   ├── preview.png             # Web 客户端界面预览
 │   └── voice-memory-hook.md    # /voice/turn 与 /voice/commit Webhook 协议规范
+├── scripts/
+│   ├── check-syntax.mjs        # 跨平台全仓 JS/MJS 语法检查
+│   └── sanitize-check.mjs      # 密钥、本地路径与内网地址脱敏扫描
+├── tests/
+│   ├── audio-pipeline.test.mjs # DSP / 音频归一化 / 分句器 / VAD 离线单测
+│   ├── gateway-core.test.mjs   # 配置校验 / 会话历史 / Ticket 鉴权 / Session 单测
+│   └── mock-e2e.test.mjs       # --mock 模式 HTTP + WebSocket 端到端冒烟测试
 ├── .env.example
 ├── .gitignore
+├── CHANGELOG.md
 ├── LICENSE
 └── package.json
 ```
@@ -134,11 +148,16 @@ live-voice-gateway/
 
 ## English
 
-A low-latency, full-duplex real-time voice call gateway built with Node.js, WebSockets, and WebAudio `AudioWorklet`. Supports barge-in (interruption), pluggable STT / LLM / TTS providers (including Breeze TTS, SenseVoice stdio ASR, and OpenAI-compatible APIs), and a decoupled memory/lifecycle webhook protocol.
+A low-latency, full-duplex real-time voice call gateway built with Node.js, WebSockets, and WebAudio `AudioWorklet`. Supports millisecond-level barge-in (interruption), pluggable STT / LLM / TTS providers (OpenAI-compatible APIs, local SenseVoice stdio ASR, Breeze voice cloning), and a decoupled memory/lifecycle webhook protocol.
 
-### Quick Start
+### Architecture Highlights
 
-Requires **Node.js >= 22** (tested on Node 24).
+- **Browser Client (`web-client/`)**: Captures 48 kHz mic input via `AudioWorklet`, downsamples to 16 kHz PCM16LE (20 ms frames), runs local VAD for instant playback cutoff on barge-in, and upsamples 24 kHz TTS audio to 48 kHz with click suppression.
+- **Node.js Gateway (`gateway/`)**: Full-duplex session state machine (`session.mjs`), server-side energy VAD with pre-roll (`vad.mjs`), Markdown-stripping streaming sentence segmenter (`segmenter.mjs`), bounded-prefetch ordered TTS queue (`tts-pipeline.mjs`), and sliding-window history (`history.mjs`).
+
+### Quick Start (`--mock` Offline Mode)
+
+Requires **Node.js >= 22** (tested on Node 22 & 24).
 
 ```bash
 git clone https://github.com/Xm-Yt/live-voice-gateway.git
@@ -150,7 +169,26 @@ npm run start:mock
 
 Open **`http://127.0.0.1:18765/`** in a modern browser (Chrome / Edge / Firefox), click **Start Call**, grant microphone permission, and speak.
 
-For production provider setup (`openai`, `webhook`, `sensevoice-stdio`, `breeze`) and webhook specs, see [docs/voice-memory-hook.md](docs/voice-memory-hook.md).
+### Providers
+
+Configure `.env` and start with `npm start`:
+
+| Stage | Mode / Provider | Key Settings & Notes |
+|---|---|---|
+| **LLM** (`LLM_PROVIDER`) | `openai` (default) | OpenAI-compatible `/chat/completions` SSE (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`); optional `VOICE_HOOK_COMMIT_URL` for post-turn memory commit |
+| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` | Delegates to external `POST /voice/turn` & `POST /voice/commit` (see [docs/voice-memory-hook.md](docs/voice-memory-hook.md)) or `registerLlmProvider()` |
+| **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | Multipart WAV upload to `<STT_BASE_URL>/audio/transcriptions` (OpenAI Whisper, Faster-Whisper, etc.) |
+| **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | Spawns local Python ASR worker over JSON lines (`STT_PYTHON`, `STT_SCRIPT`, `STT_MODEL_DIR`) |
+| **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | Streams WAV or raw PCM16LE normalized to 24 kHz mono |
+| **TTS** (`TTS_PROVIDER`) | `breeze` | Multipart HTTP streaming adapter for Breeze / voice-clone services (`BREEZE_URL`, `BREEZE_VOICE`) |
+
+### Verification & Troubleshooting
+
+- **Run offline tests & checks**: `npm run sanitize-check && npm run check:syntax && npm test`
+- **Microphone permission on non-`localhost` origins**: Browsers restrict `AudioWorklet` and `getUserMedia` to secure contexts (`https://` or `http://localhost` / `http://127.0.0.1`). Terminate TLS (`https://` + `wss://`) at a reverse proxy for remote deployments.
+- **Cross-origin WebSocket 403**: Add your frontend origin to `VOICE_ALLOWED_ORIGINS` (comma-separated). When `VOICE_WS_SECRET` is set, pass a signed HMAC ticket via `?ticket=...`.
+
+See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 

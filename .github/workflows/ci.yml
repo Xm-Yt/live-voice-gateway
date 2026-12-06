@@ -9,12 +9,19 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [22, 24]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node-version }}
           cache: 'npm'
       - run: npm ci
-      - name: Syntax check all gateway modules
-        run: find gateway -name "*.mjs" -print0 | xargs -0 -n1 node --check
+      - name: Run sanitization scan
+        run: npm run sanitize-check
+      - name: Check syntax across all JS/MJS files
+        run: npm run check:syntax
+      - name: Run offline unit and mock E2E tests
+        run: npm test
