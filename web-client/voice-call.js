@@ -156,6 +156,25 @@
     let renewTimer = null;
     let droppedUplinkFrames = 0;
     const latencyLog = [];
+    let negotiated = false;
+    const features = new Set();
+    const pendingFinal = new Map();
+    function awaitFinal(turn, interrupted, reason) {
+      if (!negotiated) return finalizeTurn(turn, interrupted, reason);
+      pendingFinal.set(turn.id,turn);
+      if (!setTimeoutImpl) {
+        pendingFinal.delete(turn.id);
+        turn.assistantText = '';
+        return finalizeTurn(turn,true,'disconnected');
+      }
+      turn.expire = setTimeoutImpl(() => {
+        if (!pendingFinal.delete(turn.id)) return;
+        turn.assistantText = '';
+        finalizeTurn(turn,true,'timeout');
+      }, 3000);
+    }
+    const audioClock = new Map();
+    let lastAudioTime = 0;
     const nowMonotonic = () => (typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now());
 
     function nextLeaseId(gen) {
@@ -302,7 +321,7 @@
         currentTurn = null;
         sendJson({ type: 'playback:timeout', turn: timedOutTurn.id, reason: 'timeout' });
         audioBridge?.discard?.(timedOutTurn.frame, timedOutTurn.utteranceSeq, timedOutTurn.id);
-        finalizeTurn(timedOutTurn, true, 'timeout');
+        awaitFinal(timedOutTurn, true, 'timeout');
         setState(muted ? 'muted' : 'listening');
       }, ms);
     }
@@ -321,6 +340,20 @@
       clearReadyTimer();
       clearPlaybackTimer();
       clearRenewTimer();
+      if (negotiated) {
+        for (const turn of [...pendingFinal.values(),currentTurn]) {
+          if (!turn || turn.finalized) continue;
+          if (turn.expire) clearTimeoutImpl?.(turn.expire);
+          turn.assistantText = '';
+          finalizeTurn(turn,true,'disconnected');
+        }
+        pendingFinal.clear();
+        currentTurn = null;
+      }
+      negotiated = false;
+      features.clear();
+      audioClock.clear();
+      lastAudioTime = 0;
       const prevSocket = socket;
       socket = null;
       safeCloseSocket(prevSocket);
@@ -380,14 +413,23 @@
         if (typeof data.utteranceSeq === 'number' && data.utteranceSeq > latestUtteranceSeq) {
           latestUtteranceSeq = data.utteranceSeq;
         }
+        if (Number.isFinite(data.audioTime)) {
+          lastAudioTime = data.audioTime;
+          if (currentTurn && Number.isFinite(data.noiseDb)) currentTurn.latency.noiseDb = data.noiseDb;
+          audioClock.set(data.frame, lastAudioTime);
+          if (audioClock.size > 256) audioClock.delete(audioClock.keys().next().value);
+        }
         if (data.event?.type === 'start') {
+          if (currentTurn?.latency && data.playback) {
+            currentTurn.latency.bargeToSilenceMs = (data.frame - (data.event.onsetFrame ?? Math.max(1,data.event.from+6))+1)*20;
+          }
           clearPlaybackTimer();
           if (data.playback) {
             sendJson({ type: 'playback:progress', ...data.playback });
           }
           latestSpeechFrame = data.frame || 0;
-          if (currentTurn && !currentTurn.finalized) {
-            finalizeTurn(currentTurn, true);
+          if (currentTurn && !currentTurn.finalized && !(data.playback && features.has('recover'))) {
+            awaitFinal(currentTurn, true);
             currentTurn = null;
           }
           setState('listening');
@@ -412,26 +454,40 @@
       }
 
       if (!currentTurn || data.turn !== currentTurn.id) return;
+      if (currentTurn.latency && Number.isFinite(data.underruns)) {
+        currentTurn.latency.audioUnderrunCount = data.underruns;
+        currentTurn.latency.queuedAudioMs = data.queuedMs;
+      }
+      if (data.type === 'resumed') currentTurn.latency.resumeLatencyMs = data.ms;
+      if (data.type === 'pauseExpired') {
+        sendJson({type:'barge:expire',turn:data.turn});
+        return;
+      }
       if (data.type === 'rejected') {
         clearPlaybackTimer();
         const rejected = currentTurn;
         currentTurn = null;
-        finalizeTurn(rejected, true);
+        if (negotiated) {
+          sendJson({type:'playback:reject',turn:rejected.id});
+          awaitFinal(rejected,true);
+        } else finalizeTurn(rejected, true);
         setState(muted ? 'muted' : 'listening');
       } else if (data.type === 'first') {
         if (currentTurn.latency && currentTurn.latency.audioFirstMs === null) {
+          if (Number.isFinite(currentTurn.speechEndTime) && Number.isFinite(data.audioTime))
+            currentTurn.latency.speechEndToAudioMs = Math.max(0, Math.round((data.audioTime-currentTurn.speechEndTime)*1000));
           currentTurn.latency.audioFirstMs = Math.max(0, Math.round(nowMonotonic() - currentTurn.latency.vadEndAt));
         }
         setState(muted ? 'muted' : 'speaking');
       } else if (data.type === 'progress') {
         if (currentTurn.audioEnded) armPlaybackTimer(gen, currentTurn.id);
-        sendJson({ type: 'playback:progress', turn: currentTurn.id, samples: data.samples });
+        sendJson({ type: 'playback:progress', turn: currentTurn.id, samples: data.samples, queuedAudioMs:data.queuedMs, underruns:data.underruns });
       } else if (data.type === 'drained') {
         clearPlaybackTimer();
-        sendJson({ type: 'playback:done', turn: currentTurn.id });
+        sendJson({ type: 'playback:done', turn: currentTurn.id, samples:data.samples });
         const finished = currentTurn;
         currentTurn = null;
-        finalizeTurn(finished, false);
+        awaitFinal(finished, false);
         setState(muted ? 'muted' : 'listening');
       }
     }
@@ -443,6 +499,10 @@
         : (rawBuffer?.buffer ? rawBuffer.buffer.slice(rawBuffer.byteOffset, rawBuffer.byteOffset + rawBuffer.byteLength) : null);
       if (!buffer || buffer.byteLength <= 4 || buffer.byteLength % 2 !== 0) return;
       const turnId = new DataView(buffer).getUint32(0, true);
+      if (turnId === 0 && features.has('backchannel') && buffer.byteLength <= 48004) {
+        audioBridge?.control?.({type:'cue',buffer});
+        return;
+      }
       if (!currentTurn || currentTurn.id !== turnId) return;
       if (callState !== 'speaking' && !muted) setState('speaking');
       audioBridge?.postAudio?.(turnId, buffer);
@@ -450,7 +510,39 @@
 
     function handleServerEvent(message, gen = callSeq) {
       if (!message || typeof message !== 'object' || !isCurrentCall(gen)) return;
+      if (message.type === 'capabilities:active') {
+        negotiated = true;
+        for (const name of message.features) features.add(name);
+        audioBridge?.control?.({type:'features', features:[...features]});
+        return;
+      }
+      if (negotiated && message.type === 'commit:status') {
+        const entry = latencyLog.find(item=>item.voiceTurnId===message.voiceTurnId);
+        if (entry) {
+          entry.commitStatus = message.commitStatus;
+          try { onLatency({...entry}); } catch { /* optional observer */ }
+        }
+        return;
+      }
+      if (negotiated && message.type === 'turn:finalized') {
+        const turn = pendingFinal.get(message.turn) || (currentTurn?.id===message.turn ? currentTurn : null);
+        if (!turn || turn.finalized) return;
+        pendingFinal.delete(turn.id);
+        if (turn.expire) clearTimeoutImpl?.(turn.expire);
+        if (currentTurn === turn) {
+          clearPlaybackTimer();
+          audioBridge?.discard?.(turn.frame,0,turn.id);
+          currentTurn = null;
+          setState(muted ? 'muted' : 'listening');
+        }
+        turn.voiceTurnId = message.voiceTurnId;
+        turn.assistantText = message.playedText || '';
+        Object.assign(turn.latency,{commitStatus:message.commitStatus,droppedDownlinkMs:message.droppedDownlinkMs});
+        finalizeTurn(turn,message.interrupted,message.reason);
+        return;
+      }
       if (message.type === 'ready') {
+        if (message.capabilities?.version === 3) sendJson({type:'capabilities',version:3,features:['recover','endpoint','early','shortFirst','buffer','noise', ...(audioBridge?.deviceSettings?.echoCancellation === true ? ['backchannel'] : [])]});
         clearReadyTimer();
         if (typeof message.sessionId === 'string' && message.sessionId.trim()) {
           boundSessionId = message.sessionId.trim();
@@ -467,6 +559,17 @@
         setState(muted ? 'muted' : 'listening');
         return;
       }
+      if (features.has('recover') && message.type === 'barge:pause' && message.turn === currentTurn?.id) {
+        clearPlaybackTimer();
+        audioBridge?.control?.({type:'pause',turn:message.turn,candidateId:message.candidateId});
+        return;
+      }
+      if (features.has('recover') && message.type === 'barge:resume' && message.turn === currentTurn?.id) {
+        audioBridge?.control?.({type:'resume',turn:message.turn,candidateId:message.candidateId});
+        if (currentTurn.audioEnded) armPlaybackTimer(gen,currentTurn.id);
+        setState(muted ? 'muted' : 'speaking');
+        return;
+      }
       if (message.type === 'vad:start') {
         if (typeof message.utteranceSeq === 'number' && message.utteranceSeq > latestUtteranceSeq) {
           latestUtteranceSeq = message.utteranceSeq;
@@ -476,6 +579,11 @@
       }
       if (message.type === 'vad:discard') {
         clearPlaybackTimer();
+        if (currentTurn && features.has('recover')) {
+          audioBridge?.control?.({type:'resume',turn:currentTurn.id,candidateId:message.utteranceSeq});
+          if (currentTurn.audioEnded) armPlaybackTimer(gen,currentTurn.id);
+          return;
+        }
         audioBridge?.discard?.(message.frame, message.utteranceSeq);
         if (!currentTurn && callState === 'thinking') {
           setState(muted ? 'muted' : 'listening');
@@ -495,6 +603,7 @@
         currentTurn = {
           id: message.turn,
           frame: message.frame,
+          speechEndTime: audioClock.get(message.speechEndFrame),
           utteranceSeq: hasUtteranceSeq ? message.utteranceSeq : 0,
           conversation: boundConversation || '',
           userText: '',
@@ -507,7 +616,12 @@
           latency: {
             turnId: message.turn,
             voiceTurnId: canonicalVoiceTurnId,
+            sttExtraRequests: message.sttExtraRequests || 0,
             vadEndAt: nowMonotonic(),
+            vadDecisionMs: audioClock.has(message.speechEndFrame)
+              ? Math.round((lastAudioTime-audioClock.get(message.speechEndFrame))*1000) : null,
+            speechEndToAudioMs: null, bargeToSilenceMs: null, resumeLatencyMs: null,
+            audioUnderrunCount: 0, queuedAudioMs: 0, droppedDownlinkMs: 0, commitStatus: 'unknown',
             vadTailMs: Number.isFinite(Number(message.vadTailMs)) ? Math.round(Number(message.vadTailMs)) : null,
             coldStart: false,
             sttQueueMs: null,
@@ -524,6 +638,10 @@
         onSubtitle({ user: '', assistant: '' });
         setState('thinking');
         audioBridge?.playTurn?.(message.turn, message.frame, currentTurn.utteranceSeq);
+        return;
+      }
+      if (negotiated && message.type==='turn:error' && !currentTurn) {
+        onError(message.hint || 'Voice processing failed');
         return;
       }
       if (!currentTurn || message.turn !== currentTurn.id) return;
@@ -589,10 +707,10 @@
         if (typeof message.voiceTurnId === 'string' && message.voiceTurnId.trim() && !currentTurn.voiceTurnId) {
           currentTurn.voiceTurnId = message.voiceTurnId.trim();
         }
-        audioBridge?.discard?.(currentTurn.frame, currentTurn.utteranceSeq, currentTurn.id);
+        audioBridge?.discard?.(currentTurn.frame, negotiated ? 0 : currentTurn.utteranceSeq, currentTurn.id);
         const cancelled = currentTurn;
         currentTurn = null;
-        finalizeTurn(cancelled, true, 'interrupted');
+        awaitFinal(cancelled, true, 'interrupted');
         setState(muted ? 'muted' : 'listening');
       } else if (message.type === 'turn:empty') {
         clearPlaybackTimer();
@@ -803,6 +921,7 @@
       callSeq += 1;
       stopping = true;
       if (currentTurn && !currentTurn.finalized) {
+        if (negotiated) currentTurn.assistantText = '';
         finalizeTurn(currentTurn, true);
       }
       currentTurn = null;
@@ -819,6 +938,7 @@
       getState: () => callState,
       getCallSeq: () => callSeq,
       getBinding: () => ({ conversation: boundConversation, sessionId: boundSessionId }),
+      getAudioSettings: () => ({...audioBridge?.deviceSettings}),
       getLatencyLog: () => latencyLog.map((item) => ({ ...item })),
       getStats: () => ({ droppedUplinkFrames }),
       isMuted: () => muted,
@@ -888,6 +1008,9 @@
       });
       if (isCancelled()) { dispose(); return { stop: dispose }; }
 
+      const applied = stream.getAudioTracks?.()[0]?.getSettings?.() || {};
+      const deviceSettings = Object.fromEntries(['echoCancellation','noiseSuppression','autoGainControl']
+        .map(key=>[key, typeof applied[key] === 'boolean' ? applied[key] : null]));
       source = context.createMediaStreamSource(stream);
       worklet = new globalThis.AudioWorkletNode(context, 'voice-duplex-processor', {
         numberOfInputs: 1,
@@ -901,6 +1024,8 @@
       worklet.connect(context.destination);
 
       return {
+        deviceSettings,
+        control(data) { if (!disposed) worklet?.port.postMessage(data); },
         configure(vad, playback) {
           if (!disposed) worklet?.port.postMessage({ type: 'configure', vad, ...(playback ? { playback } : {}) });
         },

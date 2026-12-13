@@ -117,12 +117,23 @@ export class Segmenter {
         && !/(?:\b(?:Mr|Mrs|Ms|Dr|Prof|vs|e\.g|i\.e)|\b[A-Z])$/u.test(this.pending.slice(Math.max(0, i - 6), i).join(''));
       const numericComma = char === ',' && /\d/u.test(this.pending[i - 1] || '')
         && (!next || /\d/u.test(next));
+      if (this.first && max === 24 && char === ':' && /\d/.test(this.pending[i-1] || '')) continue;
       if (dot || SENTENCE_END.test(char) || (this.first && FIRST_PAUSE.test(char) && !numericComma)) {
         let end = i + 1;
         while (TRAILING_MARK.test(this.pending[end] || '')) end += 1;
         return end;
       }
       if (i >= max / 2 && /\s/u.test(char)) naturalBreak = i + 1;
+    }
+    if (this.first && max === 24 && this.pending.length >= max && !naturalBreak) {
+      const token = /[A-Za-z0-9_./:%+年月日-]/;
+      let cut = limit;
+      while (cut && token.test(this.pending[cut-1])) cut--;
+      if (cut >= this.minFirstLetters) return cut;
+      let end = limit;
+      while (end < this.pending.length && token.test(this.pending[end])) end++;
+      if (end === this.pending.length && !flush && end < SENTENCE_LIMIT) return 0;
+      return Math.min(end,SENTENCE_LIMIT);
     }
     if (this.pending.length >= max) return naturalBreak || limit;
     return flush ? this.pending.length : 0;

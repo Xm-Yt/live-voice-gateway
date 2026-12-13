@@ -79,7 +79,15 @@ export class VoiceDetector {
     }
 
     if (!this.speechStart) {
-      const threshold = replyActive && this.onset ? this.endPower : this.startPower;
+      if (this.adaptive && !replyActive && !this.onset && power < this.startPower) {
+        this.floor = .96*(this.floor ?? power)+.04*power;
+      }
+      // Manual onset is a lower bound. Limit noise compensation to +8 dB.
+      this.gatePower = this.adaptive
+        ? Math.min(this.startPower*6.31, Math.max(this.startPower,(this.floor || 0)*6.31))
+        : this.startPower;
+      const threshold = replyActive && this.onset ? this.endPower
+        : this.gatePower * (replyActive && this.adaptive ? 1.58 : 1);
       this.onset = power >= threshold ? this.onset + 1 : 0;
       const required = replyActive ? this.bargeFrames : START_FRAMES;
       if (this.onset < required) return null;

@@ -1,3 +1,4 @@
+import { endpointFrames } from './turn-policy.mjs';
 import { randomUUID } from 'node:crypto';
 import { addAbortSignal, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -95,9 +96,87 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     ? configuredSessionId
     : `voice-${randomUUID().slice(0, 12)}`;
   const boundConversation = String(handshake?.conversation || config?.llm?.conversation || 'default:main').trim() || 'default:main';
+  // One optional STT probe per utterance. Never send provisional text to generation.
+  let probe = null;
+  let defaultEnd = vad.endFrames;
+  function clearProbe() {
+    probe?.controller.abort();
+    probe = null;
+    vad.endFrames = defaultEnd;
+  }
+
+  function updateProbe() {
+    if (!capturing || candidate || !(features.has('endpoint') || features.has('early'))) return;
+    if (probe && !probe.stale && !vad.silence) {
+      probe.stale = true;
+      probe.controller.abort();
+      vad.endFrames = defaultEnd;
+    }
+    if (probe || vad.silence !== (features.has('early') ? 8 : 10) || vad.voiced < 6) return;
+    const item = probe = {controller:new AbortController()};
+    if (features.has('endpoint')) vad.endFrames = 75;
+    const input = Buffer.concat(capturing.slice(0,-5));
+    Promise.resolve().then(()=>adapters.transcribe(input,item.controller.signal, info=>{item.detail=info;}))
+      .then(text=>{
+        if (probe !== item || item.stale) return;
+        if (text) item.text = text;
+        if (features.has('endpoint')) vad.endFrames = endpointFrames(text);
+      }).catch(()=>{ if (probe === item && !item.stale) vad.endFrames = defaultEnd; });
+  }
+
+  let candidate = null;
+  function clearCandidate() {
+    if (!candidate) return;
+    clearTimeout(candidate.timer);
+    candidate.controller.abort();
+    candidate = null;
+  }
+
+  function resolveCandidate(item, resume, result) {
+    if (!item || item !== candidate || item.turn !== current) return;
+    clearCandidate();
+    if (resume) {
+      send({type:'barge:resume',turn:current.id,candidateId:item.id});
+      if (current.assistant !== undefined) armPlaybackDoneTimer(current);
+    } else {
+      cancel(true,true);
+      if (item.start) item.start(result);
+    }
+  }
+
+  function pauseReply(id) {
+    clearPlaybackDoneTimer();
+    const item = {id, turn:current, base:current.sentSamples, controller:new AbortController()};
+    candidate = item;
+    item.timer = setTimeout(()=>resolveCandidate(item,false),1500);
+    item.timer.unref?.();
+    send({type:'barge:pause',turn:current.id,candidateId:id});
+  }
+
   let capturing = null;
   let current = null;
   let closed = false;
+  const cueController = new AbortController();
+  // Reserved PCM turn zero carries at most two session-local cues, never a history entry.
+  async function prepareCues() {
+    for (const text of ['嗯。','嗯？']) {
+      if (closed || current || cueController.signal.aborted) return;
+      const chunks = [Buffer.alloc(4)];
+      let size = 0;
+      // Public demo samples are synthetic tones. No call to a paid voice provider.
+      const tone = Buffer.alloc(9600);
+      for (let n=0;n<4800;n++) {
+        const hz = text.endsWith('？') ? 170 + n/160 : 190 - n/320;
+        tone.writeInt16LE(Math.round(5000*Math.sin(2*Math.PI*n*hz/24000)*Math.sin(Math.PI*n/4800)),2*n);
+      }
+      chunks.push(tone);
+      size = tone.length;
+      if (size && size <= 48000 && !closed && !current) send(Buffer.concat(chunks));
+    }
+  }
+  let negotiated = false;
+  const features = new Set();
+  const offered = config.features ?? [];
   let turnId = 0;
   let previewOnly = false;
   let lastClientFrame = 0;
@@ -114,21 +193,22 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     }
   }
 
-  function finishTurnPlayback(turn, { timedOut = false } = {}) {
+  function finishTurnPlayback(turn, { timedOut = false, incomplete = false } = {}) {
     if (!turn || current !== turn || turn.assistant === undefined) return;
     clearPlaybackDoneTimer();
+    clearCandidate();
     const hasDownlinkDrop = Number(turn.droppedDownlinkPackets || 0) > 0;
-    const isDegraded = Boolean(turn.ttsFallback || hasDownlinkDrop);
+    const isDegraded = Boolean(incomplete || turn.ttsFallback || hasDownlinkDrop);
     const partial = Boolean(timedOut || isDegraded);
     const reason = timedOut ? 'timeout' : (isDegraded ? 'degraded' : 'completed');
+    current = null;
     commitTurnOnce(turn, partial, reason);
     if (history.record(turn, partial)) showHistory();
-    current = null;
   }
 
   function armPlaybackDoneTimer(turn) {
     clearPlaybackDoneTimer();
-    if (!turn || !Number.isFinite(playbackDoneTimeoutMs) || playbackDoneTimeoutMs <= 0) return;
+    if (candidate || !turn || !Number.isFinite(playbackDoneTimeoutMs) || playbackDoneTimeoutMs <= 0) return;
     playbackDoneTimer = setTimeout(() => {
       playbackDoneTimer = null;
       if (current !== turn) return;
@@ -142,7 +222,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     if (socket.bufferedAmount > 512 * 1024) {
       closed = true;
       recent.length = 0;
-      cancel(false);
+      cancel(false, true, 'disconnected');
       socket.close(1013, 'Client is too slow');
       return;
     }
@@ -154,34 +234,30 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   }
 
   function commitTurnOnce(turn, interrupted = false, reason = '') {
-    if (!adapters.commitTurn || !turn || turn.committed || !turn.user) return;
+    if (!turn || turn.committed || !turn.user) return;
     turn.committed = true;
-    const hasDownlinkDrop = Number(turn.droppedDownlinkPackets || 0) > 0;
-    const isDegraded = Boolean(turn.ttsFallback || hasDownlinkDrop);
-    const terminalReason = reason || (isDegraded ? 'degraded' : (interrupted ? 'interrupted' : 'completed'));
-    const partial = Boolean(
-      interrupted
-      || terminalReason === 'timeout'
-      || terminalReason === 'degraded'
-      || terminalReason === 'tts_fallback'
-      || isDegraded,
-    );
-    let playedText = '';
-    let spokenRatio = 0;
-    if (partial) {
-      playedText = turn.spoken
-        .filter(({ endSample }) => endSample <= turn.playedSamples)
-        .map(({ text }) => text)
-        .join(' ')
-        .trim();
-      spokenRatio = turn.sentSamples > 0
-        ? Math.max(0, Math.min(1, Number((turn.playedSamples / turn.sentSamples).toFixed(3))))
-        : 0;
-    } else {
-      playedText = String(turn.assistant ?? '').trim();
-      spokenRatio = 1;
+    const partial = interrupted || Boolean(turn.ttsFallback || turn.droppedDownlinkPackets);
+    const terminalReason = reason || (partial ? 'interrupted' : 'completed');
+    const heard = [];
+    for (const part of turn.spoken) {
+      if (!part.complete || part.endSample > turn.playedSamples) break;
+      heard.push(part);
     }
-    void Promise.resolve(adapters.commitTurn({
+    turn.spoken = heard;
+    const playedText = heard.map(part => part.text).join(' ').trim();
+    turn.assistant = playedText;
+    const totalSamples = turn.sentSamples + (turn.droppedSamples || 0);
+    const spokenRatio = totalSamples ? turn.playedSamples / totalSamples : 0;
+    const identity = {turn:turn.id, voiceTurnId:turn.voiceTurnId};
+    if (negotiated) send({type:'turn:finalized', ...identity, playedText, interrupted:partial,
+      reason:terminalReason, droppedDownlinkMs:(turn.droppedSamples || 0)/24,
+      commitStatus:adapters.commitTurn ? 'pending' : 'disabled'});
+    if (!adapters.commitTurn) return;
+    const report = commitStatus => {
+      if (commitStatus === 'failed' || commitStatus === 'unconfirmed') console.warn('[voice-session] commit',commitStatus);
+      if (negotiated) send({type:'commit:status', ...identity, commitStatus});
+    };
+    void Promise.resolve().then(() => adapters.commitTurn({
       session_id: boundSessionId,
       conversation: boundConversation,
       turn_id: turn.voiceTurnId,
@@ -191,19 +267,16 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       reason: terminalReason,
       spoken_ratio: spokenRatio,
       at: turn.startedEpochMs,
-    })).then((res) => {
-      if (res && res.ok === false) {
-        console.warn(`[voice-session] commitTurn failed (${turn.voiceTurnId}): ${res.error || res.status || 'unknown'}`);
-      }
-    }).catch((error) => {
-      console.warn(`[voice-session] commitTurn error (${turn.voiceTurnId}): ${String(error?.message ?? error)}`);
-    });
+    })).then(res => report(res?.ok && res.commitStatus === 'committed' ? (res.filtered ? 'filtered' : 'committed')
+      : res?.ok === false ? 'failed' : 'unconfirmed')).catch(() => report('failed'));
   }
 
   function cancel(notify, interrupted = false, reason = '') {
+    clearCandidate();
     clearPlaybackDoneTimer();
     if (!notify) {
       capturing = null;
+      clearProbe();
       vad.reset();
     }
     if (!current) return;
@@ -239,16 +312,20 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       ? Number(config.downlinkDropLimitBytes)
       : DOWNLINK_DROP_LIMIT_BYTES;
     for (let offset = 0; offset < bytes.length; offset += PACKET_BYTES) {
+      if (candidate && turn.sentSamples - candidate.base + Math.min(PACKET_BYTES,bytes.length-offset)/2 > 48000)
+        resolveCandidate(candidate,false);
+      signal.throwIfAborted();
       if (socket.bufferedAmount > highWater) {
-        const deadline = performance.now() + 3000;
-        do {
-          await delay(8, undefined, { signal });
-        } while (socket.bufferedAmount > highWater && performance.now() < deadline);
-        if (socket.bufferedAmount > dropLimit) {
-          turn.droppedDownlinkPackets = (turn.droppedDownlinkPackets || 0) + 1;
-          continue;
+        const begin = performance.now();
+        const budget = Math.max(0,(config.congestionMs ?? 1500) - (turn.blockedMs || 0));
+        while (socket.bufferedAmount > highWater && socket.bufferedAmount <= dropLimit && performance.now()-begin < budget)
+          await delay(8, undefined, {signal});
+        turn.blockedMs = (turn.blockedMs || 0) + performance.now()-begin;
+        if (socket.bufferedAmount > highWater) {
+          turn.droppedSamples = (bytes.length-offset)/2;
+          turn.droppedDownlinkPackets = Math.ceil((bytes.length-offset)/PACKET_BYTES);
+          throw new ProviderError('network');
         }
-        if (socket.bufferedAmount > highWater) throw new ProviderError('network');
       }
       signal.throwIfAborted();
       const pcmPart = bytes.subarray(offset, offset + PACKET_BYTES);
@@ -262,6 +339,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   }
 
   function newTurn({ vadTailMs = 0 } = {}) {
+    cueController.abort();
     const turn = {
       id: ++turnId,
       startedAt: performance.now(),
@@ -317,8 +395,8 @@ export function attachSession(socket, config, adapters, handshake = {}) {
 
   async function runTurn(turn, pcm) {
     const signal = turn.controller.signal;
-    let sttDetail = null;
-    const transcript = await stage('STT', () => adapters.transcribe(pcm, signal, (info) => {
+    let sttDetail = turn.prepared?.detail ?? null;
+    const transcript = turn.prepared ? turn.prepared.text : await stage('STT', () => adapters.transcribe(pcm, signal, (info) => {
       if (info && typeof info === 'object') sttDetail = info;
     }));
     signal.throwIfAborted();
@@ -354,7 +432,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       : undefined;
     let emittedFirstSegment = false;
     const generate = stage('LLM', async () => {
-      const segmenter = new Segmenter({ minFirstLetters: firstMinLetters, firstLimit });
+      const segmenter = new Segmenter(features.has('shortFirst') ? {minFirstLetters:8,firstLimit:24} : { minFirstLetters: firstMinLetters, firstLimit });
       const onMeta = ({ turnId: serverTurnId, memoryStatus, memoryMs, contextMs }) => {
         if (serverTurnId) turn.voiceTurnId = serverTurnId;
         turn.memoryStatus = memoryStatus || '';
@@ -382,6 +460,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
           receivedText = true;
           metric(turn, 'llmFirst');
         }
+        turn.draft = reply;
         emit(turn, 'subtitle', { delta });
         if (!sentences.destroyed) {
           for (const text of segmenter.push(delta)) {
@@ -413,12 +492,16 @@ export function attachSession(socket, config, adapters, handshake = {}) {
         for await (const job of orderedSpeech(sentences, adapters.synthesize, config.tts.prefetch ?? 1, signal)) {
           if (isBreeze && sentenceIndex > 0) await sendPcm(turn, INTER_SENTENCE_PAUSE);
           const stream = isBreeze ? fadeUtterancePcm(job.audio) : job.audio;
+          const startSample = turn.sentSamples;
+          const drops = turn.droppedDownlinkPackets || 0;
           for await (const bytes of stream) await sendPcm(turn, bytes);
-          turn.spoken.push({ text: job.text, endSample: turn.sentSamples });
+          turn.spoken.push({ text: job.text, startSample, endSample: turn.sentSamples,
+            complete: turn.sentSamples > startSample && drops === (turn.droppedDownlinkPackets || 0) });
           sentenceIndex += 1;
         }
       } catch (error) {
         signal.throwIfAborted();
+        if (turn.droppedDownlinkPackets) return;
         if (config.tts.provider !== 'breeze' || !(error instanceof ProviderError)) throw error;
         turn.ttsFallback = true;
         emit(turn, 'tts:fallback', { httpStatus: error.httpStatus, hint: providerHint(error.kind, error.httpStatus) });
@@ -466,7 +549,9 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     if (recent.length > PRE_ROLL_FRAMES + MAX_ONSET_FRAMES) recent.shift();
 
     if (vadEvent?.type === 'start') {
-      cancel(true, true);
+      if (candidate) cancel(true,true);
+      if (features.has('recover') && current?.sentSamples && replyActive) pauseReply(activeUtteranceSeq || vadEvent.frame);
+      else cancel(true,true);
       capturing = recent.slice(-(vadEvent.frame - vadEvent.from + 1));
       if (packetUtteranceSeq > 0) activeUtteranceSeq = packetUtteranceSeq;
       send({
@@ -479,33 +564,56 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     }
 
     if (capturing) capturing.push(pcm);
-    if (vadEvent?.type !== 'end') return;
+    if (candidate && capturing && vad.voiced >= 30) resolveCandidate(candidate,false);
+    if (vadEvent?.type !== 'end') return updateProbe();
+    const prepared = probe && !probe.stale && probe.text && !vadEvent.forced ? probe : undefined;
+    const sttExtraRequests = probe && !prepared ? 1 : 0;
+    clearProbe();
     const captured = capturing;
     capturing = null;
     const eventMeta = {
       frame: vadEvent.frame,
+      sttExtraRequests,
+      speechEndFrame: lastClientFrame ? lastClientFrame - vad.silence : undefined,
       ...(lastClientFrame ? { clientFrame: lastClientFrame } : {}),
       ...(activeUtteranceSeq ? { utteranceSeq: activeUtteranceSeq } : {}),
     };
     if (!vadEvent.accepted || !Array.isArray(captured) || captured.length === 0) {
-      send({ type: 'vad:discard', ...eventMeta });
+      if (candidate) resolveCandidate(candidate,true);
+      else send({ type: 'vad:discard', ...eventMeta });
       return;
     }
 
     const trimFrames = Math.max(0, Math.min(captured.length, vadEvent.trimFrames || 0));
     const trimmed = trimFrames ? captured.slice(0, captured.length - trimFrames) : captured;
     if (trimmed.length === 0) {
-      send({ type: 'vad:discard', ...eventMeta });
+      if (candidate) resolveCandidate(candidate,true);
+      else send({ type: 'vad:discard', ...eventMeta });
       return;
     }
 
+    const pcmInput = Buffer.concat(trimmed);
+    const start = result => startTurn(pcmInput, trimFrames, eventMeta, vadEvent, result);
+    if (!candidate) return start(prepared);
+    const item = candidate;
+    item.start = start;
+    Promise.resolve().then(()=>adapters.transcribe(pcmInput,item.controller.signal)).then(text=>{
+      const word = String(text ?? '').replace(/[。！？，、,.!?\s]/gu,'');
+      const question = /[?？]|(?:吗|呢|[对好可]不[对好可])(?:[。！\s]*)$/u.test(item.turn.draft || '');
+      const resume = !word || (!question && /^(嗯|嗯嗯|哦|噢|哈哈|对对)$/u.test(word));
+      resolveCandidate(item,resume,{text});
+    }).catch(()=>resolveCandidate(item,false));
+  }
+
+  function startTurn(pcmInput, trimFrames, eventMeta, vadEvent, result) {
     const turn = newTurn({ vadTailMs: trimFrames * 20 });
+    turn.prepared = result;
+    turn.latency.sttExtraRequests = eventMeta.sttExtraRequests;
     turn.utteranceSeq = activeUtteranceSeq;
     emit(turn, 'vad:end', { ...eventMeta, voiceTurnId: turn.voiceTurnId, vadTailMs: turn.latency.vadTailMs, forced: vadEvent.forced });
-    void runTurn(turn, Buffer.concat(trimmed)).catch((error) => {
+    void runTurn(turn, pcmInput).catch((error) => {
       if (current !== turn) return;
-      current = null;
-      turn.controller.abort();
+      cancel(false, true, 'error');
       send({
         type: 'turn:error',
         turn: turn.id,
@@ -529,11 +637,22 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       socket.close(1003, 'Invalid control message');
       return;
     }
-    if (message?.type === 'preview:start') {
+    if (message?.type === 'capabilities' && message.version === 3 && !negotiated && !turnId) {
+      negotiated = true;
+      for (const feature of offered) if (Array.isArray(message.features) && message.features.includes(feature)) features.add(feature);
+      vad.adaptive = features.has('noise');
+      send({type:'capabilities:active', features:[...features]});
+      if (features.has('backchannel')) void prepareCues().catch(()=>features.delete('backchannel'));
+    } else if (message?.type === 'playback:reject' && negotiated && current?.id === message.turn) {
+      cancel(true,true);
+    } else if (message?.type === 'barge:expire' && features.has('recover') && current?.id === message.turn) {
+      cancel(true,true);
+    } else if (message?.type === 'preview:start') {
       void startPreview();
     } else if (message?.type === 'vad:configure') {
       if (validVadSettings(message.vad) && Number.isSafeInteger(message.revision)) {
         vad.configure(message.vad);
+        defaultEnd = vad.endFrames;
         send({ type: 'vad:configured', revision: message.revision });
       }
     } else if (
@@ -543,14 +662,23 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       && message.samples >= 0
       && message.samples <= current.sentSamples
     ) {
+      const before = current.playedSamples;
       current.playedSamples = Math.max(current.playedSamples, message.samples);
-      if (current.assistant !== undefined) armPlaybackDoneTimer(current);
+      if (current.assistant !== undefined && current.playedSamples > before) armPlaybackDoneTimer(current);
     } else if (message?.type === 'playback:timeout' && current?.id === message.turn && current.assistant !== undefined) {
       finishTurnPlayback(current, { timedOut: true });
     } else if (message?.type === 'playback:done' && current?.id === message.turn && current.assistant !== undefined) {
-      finishTurnPlayback(current, { timedOut: message.reason === 'timeout' });
+      const valid = Number.isSafeInteger(message.samples) && message.samples >= 0 && message.samples <= current.sentSamples;
+      if (valid) current.playedSamples = Math.max(current.playedSamples, message.samples);
+      else if (!negotiated && message.samples === undefined && !current.ttsFallback && !current.droppedDownlinkPackets)
+        current.playedSamples = current.sentSamples;
+      finishTurnPlayback(current, { timedOut: message.reason === 'timeout', incomplete: current.playedSamples !== current.sentSamples });
     } else if (message?.type === 'history:clear') {
       cancel(true);
+      clearProbe();
+      capturing = null;
+      recent.length = 0;
+      vad.reset();
       history.clear();
       showHistory(true);
     }
@@ -558,20 +686,22 @@ export function attachSession(socket, config, adapters, handshake = {}) {
 
   socket.on('close', () => {
     closed = true;
+    cueController.abort();
     recent.length = 0;
-    const hadPlayed = Boolean(current && current.user && (current.playedSamples > 0 || current.assistant !== undefined));
+    const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
   });
 
   socket.on('error', () => {
     closed = true;
+    cueController.abort();
     recent.length = 0;
-    const hadPlayed = Boolean(current && current.user && (current.playedSamples > 0 || current.assistant !== undefined));
+    const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
   });
 
   send({
-    type: 'ready',
+    type: 'ready', capabilities: {version:3, features:offered},
     sessionId: boundSessionId,
     conversation: boundConversation,
     vad: config.vad,

@@ -88,7 +88,15 @@ class VoiceDetector {
     }
 
     if (!this.speechStart) {
-      const threshold = replyActive && this.onset ? this.endPower : this.startPower;
+      if (this.adaptive && !replyActive && !this.onset && power < this.startPower) {
+        this.floor = .96*(this.floor ?? power)+.04*power;
+      }
+      // Manual onset is a lower bound. Limit noise compensation to +8 dB.
+      this.gatePower = this.adaptive
+        ? Math.min(this.startPower*6.31, Math.max(this.startPower,(this.floor || 0)*6.31))
+        : this.startPower;
+      const threshold = replyActive && this.onset ? this.endPower
+        : this.gatePower * (replyActive && this.adaptive ? 1.58 : 1);
       this.onset = power >= threshold ? this.onset + 1 : 0;
       const required = replyActive ? this.bargeFrames : START_FRAMES;
       if (this.onset < required) return null;
@@ -98,6 +106,7 @@ class VoiceDetector {
       return {
         type: 'start',
         frame: this.frame,
+        onsetFrame: this.speechStart,
         from: Math.max(1, this.speechStart - PRE_ROLL_FRAMES),
       };
     }
@@ -148,7 +157,21 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
 
     this.port.onmessage = ({ data }) => {
       if (!data) return;
-      if (data.type === 'configure') {
+      if (data.type === 'cue' && this.features?.has('backchannel')) {
+        this.cues ??= [];
+        if (this.cues.length < 2) this.cues.push(new Int16Array(data.buffer,4));
+      } else if (data.type === 'features') {
+        this.features = new Set(data.features);
+        if (this.vad) this.vad.adaptive = this.features.has('noise');
+      } else if (data.type === 'pause' && this.turn === data.turn && !this.paused) {
+        this.paused = data.candidateId;
+        this.pauseStart = currentFrame;
+      } else if (data.type === 'resume' && this.paused && data.turn === this.turn && data.candidateId === this.paused) {
+        this.paused = 0;
+        this.pendingFrame = 0;
+        this.resumeFrame = currentFrame;
+        this.ramp = Math.round(AUDIO_RATE * .03);
+      } else if (data.type === 'configure') {
         if (this.vad) this.vad.configure(data.vad);
         else this.vad = new VoiceDetector(data.vad);
         const requestedBuf = Number(data.playback?.startBufferSamples);
@@ -157,6 +180,7 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
         }
       } else if (data.type === 'mute') {
         this.muted = Boolean(data.muted);
+        this.cue = null;
       } else if (data.type === 'play') {
         const hasUtteranceSeq = typeof data.utteranceSeq === 'number' && data.utteranceSeq > 0;
         if (hasUtteranceSeq && data.utteranceSeq < this.utteranceSeq) {
@@ -194,6 +218,9 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
       this.fadeOutStart = this.lastOutput;
       this.fadeOutRemaining = FADE_SAMPLES;
     }
+    this.paused = 0;
+    this.ramp = 0;
+    this.resumeFrame = null;
     this.turn = 0;
     this.queue = [];
     this.buffered = 0;
@@ -202,6 +229,7 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
     this.started = false;
     this.playing = false;
     this.ended = false;
+    this.underruns = 0;
     this.renderedSamples = 0;
     this.lastReportedSamples = 0;
     this.fadeInRemaining = 0;
@@ -222,13 +250,27 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
       const packet = this.micPacket;
       const replyActive = Boolean(this.pendingFrame || this.turn);
       const event = this.vad.push(new DataView(packet, MIC_HEADER_BYTES), replyActive);
+      if (this.cues?.length) {
+        if (event?.type === 'start') this.cueUsed = false;
+        if (replyActive || !this.vad.speechStart || !this.vad.silence) this.cue = null;
+        else if (!this.cueUsed && this.vad.voiced >= 250 && this.vad.silence === 6 &&
+                 currentFrame - (this.lastCue ?? -Infinity) >= AUDIO_RATE*15) {
+          this.cue = this.cues[this.utteranceSeq % this.cues.length];
+          this.cueIndex = 0;
+          this.lastCue = currentFrame;
+          this.cueUsed = true;
+        }
+      }
       let playback;
       if (event?.type === 'start') {
         this.utteranceSeq = (this.utteranceSeq + 1) & 0xffff;
         if (this.utteranceSeq === 0) this.utteranceSeq = 1;
         if (this.turn) playback = { turn: this.turn, samples: this.renderedSamples };
         this.pendingFrame = 0;
-        this.resetPlayback();
+        if (this.turn && this.features?.has('recover')) {
+          this.paused = this.utteranceSeq;
+          this.pauseStart = currentFrame;
+        } else this.resetPlayback();
       } else if (event?.type === 'end') {
         this.pendingFrame = event.accepted ? event.frame : 0;
       }
@@ -240,7 +282,7 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
       header.setUint16(6, this.utteranceSeq & 0xffff, true);
       const level = frame % 4 === 0 ? 10 * Math.log10(Math.max(1e-9, this.vad.power)) : undefined;
       this.port.postMessage(
-        { type: 'mic', packet, frame, utteranceSeq: this.utteranceSeq, event, level, playback },
+        { type: 'mic', noiseDb: this.vad.floor ? Math.round(10*Math.log10(this.vad.floor)) : undefined, audioTime: currentFrame / AUDIO_RATE, packet, frame, utteranceSeq: this.utteranceSeq, event, level, playback },
         [packet],
       );
       this.micPacket = new ArrayBuffer(MIC_HEADER_BYTES + FRAME_BYTES);
@@ -250,6 +292,18 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
   }
 
   play(output) {
+    if (this.cue && !this.turn && !this.muted && !this.pendingFrame) {
+      for (let j=0;j<output.length && this.cueIndex < this.cue.length*2;j++)
+        output[j] = this.cue[this.cueIndex++ >> 1]/65536;
+      return;
+    }
+    if (this.paused) {
+      if (currentFrame-this.pauseStart > AUDIO_RATE*2) {
+        this.port.postMessage({type:'pauseExpired',turn:this.turn});
+        this.resetPlayback();
+      }
+      return;
+    }
     let i = 0;
     if (!this.turn || !this.playing) {
       if (this.fadeOutRemaining > 0) {
@@ -273,6 +327,7 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
     for (; i < output.length; i += 1) {
       const time = (currentFrame + i) / AUDIO_RATE;
       if (!this.buffered) {
+        if (!this.ended && this.playing && this.started) this.underruns++;
         this.playing = false;
         if (Math.abs(this.lastOutput) > 1e-4) {
           this.fadeOutStart = this.lastOutput;
@@ -286,7 +341,13 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
           if (this.fadeOutRemaining === 0) this.lastOutput = 0;
         }
         if (this.ended) {
-          this.port.postMessage({ type: 'drained', turn: this.turn, samples: this.renderedSamples, audioTime: time });
+          if (this.features?.has('buffer') && this.started) {
+            this.stable = this.underruns ? 0 : (this.stable || 0)+1;
+            const delta = this.underruns ? 960 : this.stable >= 3 ? -480 : 0;
+            if (delta) this.stable = 0;
+            this.startBufferSamples = Math.min(5760,Math.max(1920,this.startBufferSamples+delta));
+          }
+          this.port.postMessage({ type: 'drained', turn: this.turn, samples: this.renderedSamples, underruns: this.underruns, queuedMs: 0, audioTime: time });
           this.pendingFrame = 0;
           this.resetPlayback();
         }
@@ -312,7 +373,7 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
         }
         if (this.renderedSamples - this.lastReportedSamples >= PROGRESS_INTERVAL_SAMPLES) {
           this.lastReportedSamples = this.renderedSamples;
-          this.port.postMessage({ type: 'progress', turn: this.turn, samples: this.renderedSamples });
+          this.port.postMessage({ type: 'progress', underruns: this.underruns, queuedMs: this.buffered/24, turn: this.turn, samples: this.renderedSamples });
         }
       } else {
         val = sample / 32768;
@@ -321,6 +382,11 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
         val *= 1 - this.fadeInRemaining / FADE_SAMPLES;
         this.fadeInRemaining -= 1;
       }
+      if (this.resumeFrame != null) {
+        this.port.postMessage({type:'resumed',turn:this.turn,ms:(currentFrame+i-this.resumeFrame)*1000/AUDIO_RATE});
+        this.resumeFrame = null;
+      }
+      if (this.ramp > 0) val *= 1 - this.ramp-- / Math.round(AUDIO_RATE*.03);
       output[i] = val;
       this.lastOutput = val;
       this.midpoint = !this.midpoint;

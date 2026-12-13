@@ -317,6 +317,11 @@ export function readConfig(env = process.env, forceMock = false) {
     port: number(env, 'PORT', 18765, 0, 65535),
     host: env.HOST?.trim() || '127.0.0.1',
     systemPrompt: systemPrompt(env),
+    features: Object.entries({
+      recover: 'RECOVERABLE_BARGE_IN', endpoint: 'ADAPTIVE_ENDPOINTING',
+      early: 'EARLY_STT', shortFirst: 'SHORT_FIRST_SEGMENT', buffer: 'ADAPTIVE_BUFFER',
+      noise: 'ADAPTIVE_NOISE_GATE', backchannel: 'BACKCHANNEL',
+    }).filter(([, key]) => /^(1|true)$/i.test(env['VOICE_' + key] || '')).map(([name]) => name),
     historyTurns: number(env, 'HISTORY_TURNS', 6, 0, 12),
     vad: { ...vad, bandpass: choice(env, 'VAD_BANDPASS', ['0', '1']) === '1' },
     stt: readProviderConfig('stt', env, forceMock),

@@ -211,7 +211,7 @@ export async function commitVoiceTurnWebhook(hookConfig, payload) {
         const data = await response.json().catch(() => null);
         const commitStatus = String(data?.status ?? '').trim().toLowerCase();
         if (data && typeof data === 'object' && data.ok === true && commitStatus === 'committed') {
-          return { ok: true, status: response.status, commitStatus, attempts: attempt };
+          return { ok: true, status: response.status, commitStatus, filtered: data.filtered === true, attempts: attempt };
         }
         lastStatus = response.status;
         lastError = commitStatus === 'pending' ? 'commit_pending' : 'unconfirmed_commit_response';
