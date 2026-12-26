@@ -108,6 +108,8 @@ OPENAI_API_KEY=your-api-key
 | **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | 流式接收 WAV 或原始 PCM16LE 音频并归一化为 24 kHz 单声道 |
 | **TTS** (`TTS_PROVIDER`) | `breeze` | 面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`、`BREEZE_TOTAL_TIMEOUT_MS`） |
 | **Speaker** (`SPEAKER_MODE`) | `off` / `mock` / `stdio` / `webhook` | 可插拔双模式声纹识别（`SPEAKER_POLICY=label\|owner-only`，与 STT 并行，支持 `sherpa-onnx` CAM++ 与 `wespeaker` CUDA，仅存 L2 归一化 centroid，提供需认证的 `/speakers` 接口） |
+| **VAD** (`VAD_PROVIDER`) | `energy`（默认） / `silero-stdio` | 默认纯 JS 能量 VAD；`silero-stdio` 通过 stdio JSON 行调用本地 Silero ONNX worker（`SILERO_VAD_PYTHON`、`SILERO_VAD_SCRIPT`、`SILERO_VAD_MODEL`、`SILERO_VAD_THRESHOLD`、`SILERO_VAD_TIMEOUT_MS`），worker 加载中、出错或超时的帧自动回退到能量判定，起止、静音与打断时长仍由原 VAD 状态机控制 |
+| **转写过滤** (`TRANSCRIPT_NOISE_FILTER`) | `1`（默认） / `0` | 丢弃纯标点/表情、事件标签、短噪声字符和孤立拉丁字母等无意义的终版 STT 结果，保留「好」「嗯」「ok」「no」等真实短回复 |
 
 <br />
 
@@ -131,7 +133,8 @@ live-voice-gateway/
 │   │   ├── dsp.mjs             # 二阶 Butterworth 双二阶滤波器
 │   │   ├── normalizer.mjs      # 流式 WAV/PCM16LE 归一化与重采样
 │   │   ├── segmenter.mjs       # 剥离 Markdown 的流式分句器
-│   │   └── vad.mjs             # 基于能量的 VAD（含 pre-roll 与打断）
+│   │   ├── transcript-filter.mjs # 终版转写噪声过滤（纯标点 / 事件标签 / 短噪声字符）
+│   │   └── vad.mjs             # 基于能量的 VAD（含 pre-roll 与打断），可选接入 Silero 神经判定
 │   ├── speaker/
 │   │   └── store.mjs           # 声纹库（L2 归一化 centroid，原子写入）
 │   └── providers/
@@ -141,6 +144,7 @@ live-voice-gateway/
 │       ├── openai-stt.mjs      # OpenAI 兼容 STT 适配器
 │       ├── openai-tts.mjs      # OpenAI 兼容 TTS 适配器
 │       ├── sensevoice-stdio.mjs# 本地 Python stdio ASR 适配器
+│       ├── silero-vad-stdio.mjs# 可选 Silero 神经 VAD stdio 适配器
 │       ├── speaker.mjs         # 可插拔声纹识别（mock / stdio / webhook）
 │       ├── wav.mjs             # WAV 封装工具
 │       ├── tts-pipeline.mjs    # 有界预取、保序输出的 TTS 队列
@@ -157,6 +161,7 @@ live-voice-gateway/
 │   ├── check-syntax.mjs        # 跨平台全仓 JS/MJS 语法检查
 │   ├── sanitize-check.mjs      # 密钥、本地路径与内网地址脱敏扫描
 │   ├── speaker-worker.py       # 本地声纹 Python worker（sherpa-onnx CAM++ / wespeaker）
+│   ├── silero-vad-worker.py    # 可选 Silero VAD Python worker（onnxruntime + numpy）
 │   └── voice-benchmark.mjs     # 离线基准测试（npm run bench）
 ├── tests/
 │   ├── audio-pipeline.test.mjs # DSP / 音频归一化 / 分句器 / VAD 离线单测
@@ -233,6 +238,8 @@ Configure `.env` and start with `npm start`:
 | **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | Streams WAV or raw PCM16LE normalized to 24 kHz mono |
 | **TTS** (`TTS_PROVIDER`) | `breeze` | Multipart HTTP streaming adapter for Breeze / voice-clone services (`BREEZE_URL`, `BREEZE_VOICE`) |
 | **Speaker** (`SPEAKER_MODE`) | `off` / `mock` / `stdio` / `webhook` | Pluggable speaker identification (`SPEAKER_POLICY=label\|owner-only`, runs in parallel with STT; supports `sherpa-onnx` CAM++ and `wespeaker` CUDA; stores only L2-normalized centroids; authenticated `/speakers` API) |
+| **VAD** (`VAD_PROVIDER`) | `energy` (default) / `silero-stdio` | Pure-JS energy VAD by default; `silero-stdio` calls a local Silero ONNX worker over stdio JSON lines (`SILERO_VAD_PYTHON`, `SILERO_VAD_SCRIPT`, `SILERO_VAD_MODEL`, `SILERO_VAD_THRESHOLD`, `SILERO_VAD_TIMEOUT_MS`). Frames where the worker is loading, errors or times out fall back to the energy decision, while onset, silence and barge-in timing stay with the existing VAD state machine |
+| **Transcript filter** (`TRANSCRIPT_NOISE_FILTER`) | `1` (default) / `0` | Drops meaningless final STT results such as punctuation/emoji only, event tags, short noise characters and lone Latin letters, while keeping real short replies like "好", "嗯", "ok" and "no" |
 
 ### Verification & Troubleshooting
 

@@ -98,6 +98,44 @@ function number(env, name, fallback, min, max) {
   return value;
 }
 
+function decimal(env, name, fallback, min, max) {
+  const raw = env[name]?.trim();
+  const value = raw ? Number(raw) : fallback;
+  if (!Number.isFinite(value) || value < min || value > max) {
+    throw new ConfigError(name + ' must be a number between ' + min + ' and ' + max);
+  }
+  return value;
+}
+
+function existingFile(path, message) {
+  try {
+    if (statSync(path).isFile()) return path;
+  } catch { /* ignore */ }
+  throw new ConfigError(message);
+}
+
+function readVadProviderConfig(env) {
+  const provider = choice(env, 'VAD_PROVIDER', ['energy', 'silero-stdio']);
+  if (provider === 'energy') return { provider };
+  const pythonEnv = env.SILERO_VAD_PYTHON?.trim() ? 'SILERO_VAD_PYTHON' : 'STT_PYTHON';
+  const script = existingFile(
+    resolve(ROOT, env.SILERO_VAD_SCRIPT?.trim() || resolve(ROOT, 'scripts', 'silero-vad-worker.py')),
+    'SILERO_VAD_SCRIPT must point to an existing file',
+  );
+  const modelRaw = env.SILERO_VAD_MODEL?.trim();
+  if (!modelRaw) throw new ConfigError('Missing SILERO_VAD_MODEL (path to silero_vad.onnx)');
+  const model = existingFile(resolve(ROOT, modelRaw), 'SILERO_VAD_MODEL must point to an existing file');
+  return {
+    provider,
+    python: executablePath(env, pythonEnv),
+    script,
+    model,
+    threshold: decimal(env, 'SILERO_VAD_THRESHOLD', 0.5, 0.05, 0.95),
+    timeoutMs: number(env, 'SILERO_VAD_TIMEOUT_MS', 150, 10, 5000),
+    readyTimeoutMs: 15000,
+  };
+}
+
 function inside(root, targetPath) {
   const rel = relative(root, targetPath);
   return rel && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
@@ -519,6 +557,8 @@ export function readConfig(env = process.env, forceMock = false) {
     }).filter(([, key]) => /^(1|true)$/i.test(env['VOICE_' + key] || '')).map(([name]) => name),
     historyTurns: number(env, 'HISTORY_TURNS', 6, 0, 12),
     vad: { ...vad, bandpass: choice(env, 'VAD_BANDPASS', ['0', '1']) === '1' },
+    vadProvider: readVadProviderConfig(env),
+    transcriptNoiseFilter: choice(env, 'TRANSCRIPT_NOISE_FILTER', ['1', '0']) === '1',
     stt: readProviderConfig('stt', env, forceMock),
     llm: readProviderConfig('llm', env, forceMock),
     tts: readProviderConfig('tts', env, forceMock),

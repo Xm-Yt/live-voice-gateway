@@ -9,6 +9,7 @@ import { createLlmProvider } from './llm.mjs';
 import { openaiTranscribe } from './openai-stt.mjs';
 import { openaiSpeech } from './openai-tts.mjs';
 import { SenseVoiceStt } from './sensevoice-stdio.mjs';
+import { SileroVadStdioProvider } from './silero-vad-stdio.mjs';
 import { createSpeakerProvider } from './speaker.mjs';
 import { ttsRequest } from './tts-request.mjs';
 import { wavFromPcm } from './wav.mjs';
@@ -248,7 +249,12 @@ export function makeAdapters(config) {
     : null;
   const llm = createLlmProvider(config.llm, withDeadline);
   const speaker = createSpeakerProvider(config.speaker);
+  const sileroVad = config.vadProvider?.provider === 'silero-stdio'
+    ? new SileroVadStdioProvider(config.vadProvider)
+    : null;
   return {
+    vadScorer: sileroVad,
+    warmupVad: sileroVad ? () => sileroVad.warmup() : undefined,
     transcribe: senseVoice
       ? (pcm, signal, onFirstByte) => senseVoice.transcribe(pcm, signal, onFirstByte)
       : (pcm, signal, onFirstByte) => transcribe(config.stt, pcm, signal, onFirstByte),
@@ -258,7 +264,7 @@ export function makeAdapters(config) {
     speakerStore: speaker.store,
     warmupSpeaker: speaker.warmup,
     close: async () => {
-      await Promise.all([senseVoice?.close(), speaker.close()]);
+      await Promise.all([senseVoice?.close(), speaker.close(), sileroVad?.close()]);
     },
     generate: llm.generate,
     commitTurn: llm.commitTurn,

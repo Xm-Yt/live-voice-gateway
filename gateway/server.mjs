@@ -525,6 +525,7 @@ export async function startServer(config = readConfig()) {
 
   if (adapters.warmupStt) void adapters.warmupStt().catch(() => {});
   if (adapters.warmupSpeaker) void adapters.warmupSpeaker().catch(() => {});
+  if (adapters.warmupVad) void adapters.warmupVad().catch(() => {});
   let closing;
   return {
     url: `http://${listenHost === '0.0.0.0' ? '127.0.0.1' : listenHost}:${port}`,

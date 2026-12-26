@@ -62,7 +62,8 @@ export class VoiceDetector {
     this.waitForSilence = false;
   }
 
-  push(pcm, replyActive = false) {
+  // neuralVoiced (optional boolean) replaces the energy decision when a neural VAD scored the frame.
+  push(pcm, replyActive = false, neuralVoiced = undefined) {
     this.frame += 1;
     let sum = 0;
     for (let offset = 0; offset < FRAME_BYTES; offset += 2) {
@@ -72,8 +73,11 @@ export class VoiceDetector {
     }
     const power = (this.power = sum / FRAME_SAMPLES);
 
+    const neural = typeof neuralVoiced === 'boolean';
+
     if (this.waitForSilence) {
-      this.silence = power < this.endPower ? this.silence + 1 : 0;
+      const quiet = neural ? !neuralVoiced : power < this.endPower;
+      this.silence = quiet ? this.silence + 1 : 0;
       if (this.silence >= this.endFrames) this.waitForSilence = false;
       return null;
     }
@@ -88,7 +92,8 @@ export class VoiceDetector {
         : this.startPower;
       const threshold = replyActive && this.onset ? this.endPower
         : this.gatePower * (replyActive && this.adaptive ? 1.58 : 1);
-      this.onset = power >= threshold ? this.onset + 1 : 0;
+      const voiced = neural ? neuralVoiced : power >= threshold;
+      this.onset = voiced ? this.onset + 1 : 0;
       const required = replyActive ? this.bargeFrames : START_FRAMES;
       if (this.onset < required) return null;
       this.speechStart = this.frame - this.onset + 1;
@@ -101,7 +106,8 @@ export class VoiceDetector {
       };
     }
 
-    if (power >= this.endPower) {
+    const voiced = neural ? neuralVoiced : power >= this.endPower;
+    if (voiced) {
       this.voiced += 1;
       this.silence = 0;
     } else {

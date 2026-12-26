@@ -8,6 +8,7 @@ import {
   FRAME_BYTES, MAX_ONSET_FRAMES, MIC_HEADER_BYTES, OUTPUT_RATE,
   PRE_ROLL_FRAMES, validVadSettings, VoiceDetector,
 } from './audio/vad.mjs';
+import { filterFinalTranscript } from './audio/transcript-filter.mjs';
 import { ConversationHistory, heardSpokenParts } from './history.mjs';
 import { ProviderError, providerHint } from './providers/index.mjs';
 import { orderedSpeech } from './providers/tts-pipeline.mjs';
@@ -89,6 +90,14 @@ async function stage(name, run) {
 
 export function attachSession(socket, config, adapters, handshake = {}) {
   const vad = new VoiceDetector(config.vad);
+  // Optional Silero neural VAD: frames are scored in arrival order before the
+  // energy state machine runs. A null score (worker loading, error, timeout)
+  // leaves neuralVoiced undefined so the energy decision applies to that frame.
+  const vadScorer = config.vadProvider?.provider === 'silero-stdio' ? adapters.vadScorer ?? null : null;
+  const sileroThreshold = Number.isFinite(config.vadProvider?.threshold) ? config.vadProvider.threshold : 0.5;
+  const noiseFilterEnabled = config.transcriptNoiseFilter !== false;
+  const cleanTranscript = (text) => filterFinalTranscript(text, { enabled: noiseFilterEnabled });
+  let audioChain = Promise.resolve();
   const recent = [];
   const history = new ConversationHistory(config.systemPrompt, config.historyTurns);
   const configuredSessionId = String(config?.llm?.sessionId ?? config?.llm?.hook?.sessionId ?? '').trim();
@@ -474,6 +483,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       coldStart: turn.latency.coldStart,
       ...(turn.latency.sttQueueMs !== null ? { sttQueueMs: turn.latency.sttQueueMs } : {}),
     });
+    transcript = cleanTranscript(transcript);
     if (!transcript) {
       emit(turn, 'turn:empty');
       if (current === turn) current = null;
@@ -622,7 +632,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     armPlaybackDoneTimer(turn);
   }
 
-  function receiveAudio(packet) {
+  function receiveAudio(packet, neuralVoiced = undefined) {
     if (closed || socket.readyState !== WebSocket.OPEN) return;
     let pcm = packet;
     let replyActive = Boolean(current || previewTurn);
@@ -649,7 +659,8 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       socket.close(1003, 'Expected 20 ms PCM16LE frames');
       return;
     }
-    const vadEvent = vad.push(new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength), replyActive);
+    const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    const vadEvent = vad.push(view, replyActive, neuralVoiced);
     recent.push(pcm);
     if (recent.length > PRE_ROLL_FRAMES + MAX_ONSET_FRAMES) recent.shift();
 
@@ -703,7 +714,8 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     if (!candidate) return start(prepared);
     const item = candidate;
     item.start = start;
-    Promise.resolve().then(()=>adapters.transcribe(pcmInput,item.controller.signal)).then(text=>{
+    Promise.resolve().then(()=>adapters.transcribe(pcmInput,item.controller.signal)).then(rawText=>{
+      const text = cleanTranscript(rawText);
       const word = String(text ?? '').replace(/[。！？，、,.!?\s]/gu,'');
       const question = /[?？]|(?:吗|呢|[对好可]不[对好可])(?:[。！\s]*)$/u.test(item.turn.draft || '');
       const resume = !word || (!question && /^(嗯|嗯嗯|哦|噢|哈哈|对对)$/u.test(word));
@@ -730,15 +742,41 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     });
   }
 
+  async function receiveAudioScored(packet) {
+    let neuralVoiced;
+    if (packet.length === FRAME_BYTES || packet.length === FRAME_BYTES + MIC_HEADER_BYTES
+      || packet.length === FRAME_BYTES + MIC_EXT_HEADER_BYTES) {
+      const offset = packet.length - FRAME_BYTES;
+      const probability = await vadScorer.score(connId, packet.subarray(offset));
+      if (typeof probability === 'number') neuralVoiced = probability >= sileroThreshold;
+    }
+    receiveAudio(packet, neuralVoiced);
+  }
+
   socket.on('message', (data, binary) => {
     if (closed) return;
     if (binary) {
-      receiveAudio(data);
+      if (!vadScorer) {
+        receiveAudio(data);
+        return;
+      }
+      const packet = Buffer.from(data);
+      audioChain = audioChain.then(() => (closed ? undefined : receiveAudioScored(packet))).catch(() => {});
       return;
     }
+    if (vadScorer) {
+      // Keep control messages ordered behind audio frames still waiting for a neural score.
+      const text = data.toString();
+      audioChain = audioChain.then(() => { if (!closed) handleControl(text); }).catch(() => {});
+      return;
+    }
+    handleControl(data.toString());
+  });
+
+  function handleControl(raw) {
     let message;
     try {
-      message = JSON.parse(data.toString());
+      message = JSON.parse(raw);
     } catch {
       socket.close(1003, 'Invalid control message');
       return;
@@ -788,8 +826,9 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       vad.reset();
       history.clear();
       showHistory(true);
+      if (vadScorer) void vadScorer.reset(connId).catch(() => {});
     }
-  });
+  }
 
   socket.on('close', () => {
     closed = true;
@@ -798,6 +837,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     recent.length = 0;
     const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
+    if (vadScorer) void vadScorer.release(connId).catch(() => {});
   });
 
   socket.on('error', () => {
@@ -807,6 +847,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     recent.length = 0;
     const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
+    if (vadScorer) void vadScorer.release(connId).catch(() => {});
   });
 
   send({
