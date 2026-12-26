@@ -124,11 +124,12 @@ class Worker:
         state = self.session(key)
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         buffer = np.concatenate([state["buffer"], samples])
+        # Cap oversized input before slicing windows so the bound is actually enforced.
+        if buffer.shape[0] > MAX_BUFFER_SAMPLES:
+            buffer = buffer[-MAX_BUFFER_SAMPLES:]
         while buffer.shape[0] >= WINDOW_SAMPLES:
             state["prob"] = self.model.infer(state, buffer[:WINDOW_SAMPLES])
             buffer = buffer[WINDOW_SAMPLES:]
-        if buffer.shape[0] > MAX_BUFFER_SAMPLES:
-            buffer = buffer[-MAX_BUFFER_SAMPLES:]
         state["buffer"] = buffer
         return float(state["prob"])
 

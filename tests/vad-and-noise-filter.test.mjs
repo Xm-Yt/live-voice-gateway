@@ -282,3 +282,209 @@ test('python silero worker reports a clear error when the model is missing', asy
   assert.match(source, /Silero VAD model file not found/);
   assert.match(source, /onnxruntime/);
 });
+
+// ---- Review fixes for 3aa6f81 ----
+
+test('burst of frames with a slow scorer falls back to energy once more than 3 frames are pending', async () => {
+  let calls = 0;
+  const slow = {
+    score: async (_session, pcm) => {
+      calls += 1;
+      await wait(60);
+      return pcm.readInt16LE(0) === 0 && pcm.readInt16LE(2) === 0 ? 0.05 : 0.9;
+    },
+    reset: async () => true,
+    release: async () => true,
+  };
+  const config = {
+    ...readConfig({ PORT: '0' }, true),
+    vadProvider: { provider: 'silero-stdio', threshold: 0.5, timeoutMs: 150 },
+  };
+  const x = session(config, { vadScorer: slow });
+  const started = performance.now();
+  for (let i = 1; i <= 12; i += 1) x.socket.emit('message', micPacket(i, 6000), true);
+  // A trailing control message is only handled after every earlier frame was processed.
+  x.socket.emit('message', Buffer.from(JSON.stringify({
+    type: 'vad:configure', revision: 3, vad: { startDb: -40, silenceMs: 440, bargeMs: 250 },
+  })), false);
+  const drained = () => x.events.some((e) => e.type === 'vad:configured' && e.revision === 3);
+  for (let i = 0; i < 400 && !drained(); i += 1) await wait(5);
+  const elapsedMs = performance.now() - started;
+  assert.ok(drained(), 'burst is fully processed');
+  assert.ok(x.events.some((e) => e.type === 'vad:start'), 'speech detected');
+  assert.ok(calls < 12, 'some frames bypassed the slow scorer, got ' + calls + ' score calls');
+  assert.ok(calls <= 4, 'only the frames within the pending limit are scored, got ' + calls);
+  // Serial scoring of 12 frames would take >= 720 ms; the backlog must drain much faster.
+  assert.ok(elapsedMs < 500, 'queue drained promptly, took ' + Math.round(elapsedMs) + ' ms');
+  x.socket.emit('close');
+});
+
+test('control messages run promptly while a neural score is stalled and keep arrival order', async () => {
+  let releaseScore;
+  const stalled = {
+    score: () => new Promise((resolve) => { releaseScore = resolve; }),
+    reset: async () => true,
+    release: async () => true,
+  };
+  const config = {
+    ...readConfig({ PORT: '0' }, true),
+    vadProvider: { provider: 'silero-stdio', threshold: 0.5, timeoutMs: 150 },
+  };
+  const x = session(config, { vadScorer: stalled });
+  for (let i = 1; i <= 6; i += 1) x.socket.emit('message', micPacket(i, 6000), true);
+  x.socket.emit('message', Buffer.from(JSON.stringify({ type: 'history:clear' })), false);
+  x.socket.emit('message', Buffer.from(JSON.stringify({
+    type: 'vad:configure', revision: 7, vad: { startDb: -40, silenceMs: 440, bargeMs: 250 },
+  })), false);
+  await wait(30);
+  assert.ok(x.events.some((e) => e.type === 'vad:configured' && e.revision === 7), 'vad:configure not blocked');
+  const clearedAt = x.events.findIndex((e) => e.type === 'history' && e.cleared === true);
+  assert.ok(clearedAt >= 0, 'history:clear not blocked');
+  // Frames that arrived before history:clear are applied before it (energy fallback),
+  // so the speech start they produced is wiped by the clear and never reappears after it.
+  const startAt = x.events.findIndex((e) => e.type === 'vad:start');
+  assert.ok(startAt >= 0 && startAt < clearedAt, 'earlier audio is processed before the control message');
+  assert.equal(x.events.slice(clearedAt + 1).some((e) => e.type === 'vad:start'), false);
+  releaseScore?.(0.9);
+  await wait(10);
+  x.socket.emit('close');
+});
+
+test('malformed packet headers are rejected without a neural scoring call', async () => {
+  for (const [length, b0, b1] of [[648, 0, 2], [648, 5, 1], [642, 0, 1], [642, 3, 0]]) {
+    let calls = 0;
+    const scorer = { score: async () => { calls += 1; return 0.9; }, reset: async () => true, release: async () => true };
+    const config = {
+      ...readConfig({ PORT: '0' }, true),
+      vadProvider: { provider: 'silero-stdio', threshold: 0.5, timeoutMs: 150 },
+    };
+    const x = session(config, { vadScorer: scorer });
+    const closes = [];
+    x.socket.close = (code) => { closes.push(code); };
+    const bad = micPacket(1, 6000).subarray(0, length);
+    bad[0] = b0; bad[1] = b1;
+    x.socket.emit('message', Buffer.from(bad), true);
+    await wait(20);
+    assert.deepEqual(closes, [1003], length + '/' + b0 + '/' + b1);
+    assert.equal(calls, 0, 'no scoring for malformed header ' + length + '/' + b0 + '/' + b1);
+    x.socket.emit('close');
+  }
+
+  // Well-formed headers (legacy 2-byte and extended 8-byte) are still scored.
+  let calls = 0;
+  const scorer = { score: async () => { calls += 1; return 0.9; }, reset: async () => true, release: async () => true };
+  const config = {
+    ...readConfig({ PORT: '0' }, true),
+    vadProvider: { provider: 'silero-stdio', threshold: 0.5, timeoutMs: 150 },
+  };
+  const x = session(config, { vadScorer: scorer });
+  x.socket.emit('message', micPacket(1, 6000), true);
+  const legacy = Buffer.alloc(642);
+  legacy[0] = 1; legacy[1] = 0;
+  frame(6000).copy(legacy, 2);
+  x.socket.emit('message', legacy, true);
+  x.socket.emit('message', frame(6000), true);
+  await wait(30);
+  assert.equal(calls, 3);
+  x.socket.emit('close');
+});
+
+test('endpoint probe timing uses the cleaned transcript without SenseVoice tags', async () => {
+  async function silenceFramesUntilEnd(probeText) {
+    const x = session({ ...readConfig({ PORT: '0' }, true), features: ['endpoint'] }, {
+      transcribe: async () => probeText,
+    });
+    x.socket.emit('message', Buffer.from(JSON.stringify({ type: 'capabilities', version: 3, features: ['endpoint'] })), false);
+    let n = 0;
+    for (let i = 0; i < 15; i += 1) x.socket.emit('message', micPacket(++n, 6000), true);
+    for (let i = 0; i < 10; i += 1) x.socket.emit('message', micPacket(++n, 0), true);
+    await wait(20);
+    let silence = 10;
+    while (silence < 40 && !x.events.some((e) => e.type === 'vad:end')) {
+      x.socket.emit('message', micPacket(++n, 0), true);
+      silence += 1;
+      await wait(2);
+    }
+    x.socket.emit('close');
+    return silence;
+  }
+  const plain = await silenceFramesUntilEnd('几点了？');
+  const tagged = await silenceFramesUntilEnd('<|zh|><|NEUTRAL|><|Speech|>几点了？');
+  assert.equal(plain, 16);
+  assert.equal(tagged, plain);
+});
+
+test('vad scorer is released once when error and close both fire', async () => {
+  let releases = 0;
+  const scorer = { score: async () => 0.1, reset: async () => true, release: async () => { releases += 1; return true; } };
+  const config = {
+    ...readConfig({ PORT: '0' }, true),
+    vadProvider: { provider: 'silero-stdio', threshold: 0.5, timeoutMs: 150 },
+  };
+  const x = session(config, { vadScorer: scorer });
+  x.socket.emit('error', new Error('boom'));
+  x.socket.emit('close');
+  x.socket.emit('close');
+  await wait(5);
+  assert.equal(releases, 1);
+});
+
+test('timed-out Silero worker is not respawned while the old process is still exiting', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lvg-silero-overlap-'));
+  const script = fakeWorkerScript(dir);
+  // Rewrite the fake worker so every scoring request hangs.
+  writeFileSync(script, readFileSync(script, 'utf8').replace(
+    'const pcm = Buffer.from(req.pcm || "", "base64");',
+    'if (!req.cmd) continue;\n  const pcm = Buffer.from(req.pcm || "", "base64");',
+  ));
+  const children = [];
+  let spawns = 0;
+  const launch = (_bin, args, opts) => {
+    spawns += 1;
+    const child = spawn(process.execPath, args.filter((a) => a !== '-B'), opts);
+    // Simulate a slow process exit on both POSIX and Windows (where taskkill bypasses child.kill).
+    const realEmit = child.emit.bind(child);
+    child.emit = (event, ...rest) => {
+      if (event === 'exit' || event === 'close') {
+        setTimeout(() => realEmit(event, ...rest), 400);
+        return true;
+      }
+      return realEmit(event, ...rest);
+    };
+    children.push(child);
+    return child;
+  };
+  const provider = new SileroVadStdioProvider({
+    python: process.execPath,
+    script,
+    model: join(dir, 'model.onnx'),
+    timeoutMs: 100,
+    readyTimeoutMs: 5000,
+    retryDelayMs: 0,
+  }, { warn: () => {}, launch });
+  t.after(async () => {
+    for (const child of children) { try { child.kill('SIGKILL'); } catch {} }
+    await provider.close();
+  });
+  assert.equal(await provider.warmup(), true);
+  assert.equal(spawns, 1);
+
+  assert.equal(await provider.score('s1', frame(6000)), null);
+  // Repeated frames right after the timeout, while the killed worker is still exiting.
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(await provider.score('s1', frame(6000)), null);
+    await wait(30);
+  }
+  assert.equal(spawns, 1, 'no overlapping spawn while the timed-out worker is exiting');
+  const alive = children.filter((child) => child.exitCode === null && child.signalCode === null).length;
+  assert.ok(alive <= 1, 'at most one live worker');
+
+  // Once the old worker has exited, a fresh one is spawned lazily.
+  let recoveredSpawn = false;
+  for (let i = 0; i < 60 && !recoveredSpawn; i += 1) {
+    await provider.score('s1', frame(6000));
+    recoveredSpawn = spawns >= 2;
+    if (!recoveredSpawn) await wait(25);
+  }
+  assert.equal(spawns, 2);
+});

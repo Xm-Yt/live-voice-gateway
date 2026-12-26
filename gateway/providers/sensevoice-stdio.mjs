@@ -5,64 +5,11 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ProviderError } from '../provider-error.mjs';
+import {
+  createTimeoutSignal, deferred, forceStop, pythonEnvironment, StderrRing, waitFor,
+} from './stdio-worker-utils.mjs';
 
-const STDERR_RING_MAX_LINES = 32;
-const STDERR_LINE_MAX_CHARS = 256;
 const DEFAULT_MAX_QUEUE = 4;
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((accept, fail) => { resolve = accept; reject = fail; });
-  return { promise, resolve, reject };
-}
-
-function waitFor(promise, signal) {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const aborted = () => reject(signal.reason);
-    signal.addEventListener('abort', aborted, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', aborted));
-  });
-}
-
-// AbortSignal.timeout() uses an unref'd timer, so a pending transcription would not
-// keep the event loop alive by itself. Use a referenced timer and clear it in finally.
-function createTimeoutSignal(ms) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
-  }, ms);
-  return { signal: controller.signal, clear: () => clearTimeout(timer) };
-}
-
-function pythonEnvironment(modelDir) {
-  const allowed = /^(?:path|systemroot|windir|systemdrive|pathext|temp|tmp|lang|lc_all|ld_library_path|cuda_visible_devices)$/iu;
-  return {
-    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name))),
-    PYTHONIOENCODING: 'utf-8',
-    PYTHONUNBUFFERED: '1',
-    PYTHONDONTWRITEBYTECODE: '1',
-    ...(modelDir ? { ASR_MODEL_DIR: modelDir } : {}),
-  };
-}
-
-function forceStop(child) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform !== 'win32') {
-    child.kill('SIGKILL');
-    return;
-  }
-  const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-    windowsHide: true,
-    stdio: 'ignore',
-  });
-  const fallback = () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  };
-  killer.once('error', fallback);
-  killer.once('exit', (code) => { if (code !== 0) fallback(); });
-}
 
 async function discardRecording(directory, path) {
   for (let attempt = 0; ; attempt += 1) {
@@ -86,7 +33,7 @@ export class SenseVoiceStt {
   #queued = 0;
   #id = 0;
   #closed;
-  #stderrRing = [];
+  #stderrRing = new StderrRing();
 
   constructor(config, wavFromPcm, { launch = spawn, tempRoot = tmpdir() } = {}) {
     this.config = config;
@@ -95,20 +42,8 @@ export class SenseVoiceStt {
     this.tempRoot = tempRoot;
   }
 
-  #pushStderr(line) {
-    const clean = String(line ?? '').replace(/[\r\n]+/g, ' ').trim();
-    if (!clean) return;
-    const clipped = clean.length > STDERR_LINE_MAX_CHARS
-      ? `${clean.slice(0, STDERR_LINE_MAX_CHARS)}…`
-      : clean;
-    this.#stderrRing.push(clipped);
-    if (this.#stderrRing.length > STDERR_RING_MAX_LINES) {
-      this.#stderrRing.shift();
-    }
-  }
-
   getRecentStderr() {
-    return [...this.#stderrRing];
+    return this.#stderrRing.snapshot();
   }
 
   #spawn() {
@@ -116,7 +51,7 @@ export class SenseVoiceStt {
     try {
       child = this.launch(this.config.python, ['-B', this.config.script, '--serve'], {
         windowsHide: true,
-        env: pythonEnvironment(this.config.modelDir),
+        env: pythonEnvironment(this.config.modelDir ? { ASR_MODEL_DIR: this.config.modelDir } : {}),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch {
@@ -148,7 +83,7 @@ export class SenseVoiceStt {
     let errLines = null;
     if (child.stderr) {
       errLines = createInterface({ input: child.stderr, crlfDelay: Infinity });
-      errLines.on('line', (line) => this.#pushStderr(line));
+      errLines.on('line', (line) => this.#stderrRing.push(line));
     }
 
     const failed = () => {

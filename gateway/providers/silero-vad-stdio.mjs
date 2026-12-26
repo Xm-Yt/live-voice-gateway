@@ -1,65 +1,16 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { ProviderError } from '../provider-error.mjs';
+import {
+  createTimeoutSignal, deferred, forceStop, pythonEnvironment, StderrRing, waitFor,
+} from './stdio-worker-utils.mjs';
 
-const STDERR_RING_MAX_LINES = 32;
-const STDERR_LINE_MAX_CHARS = 256;
 const MAX_PENDING_PER_SESSION = 3;
 const WARN_INTERVAL_MS = 10_000;
 const RESPAWN_BACKOFF_MS = 2_000;
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((accept, fail) => { resolve = accept; reject = fail; });
-  return { promise, resolve, reject };
-}
-
-function waitFor(promise, signal) {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const aborted = () => reject(signal.reason);
-    signal.addEventListener('abort', aborted, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', aborted));
-  });
-}
-
-// AbortSignal.timeout() uses an unref'd timer, so a pending request would not
-// keep the event loop alive by itself. Use a referenced timer and clear it in finally.
-function createTimeoutSignal(ms) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
-  }, ms);
-  return { signal: controller.signal, clear: () => clearTimeout(timer) };
-}
-
-function pythonEnvironment() {
-  const allowed = /^(?:path|systemroot|windir|systemdrive|pathext|temp|tmp|lang|lc_all|ld_library_path|cuda_visible_devices)$/iu;
-  return {
-    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name))),
-    PYTHONIOENCODING: 'utf-8',
-    PYTHONUNBUFFERED: '1',
-    PYTHONDONTWRITEBYTECODE: '1',
-  };
-}
-
-function forceStop(child) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform !== 'win32') {
-    child.kill('SIGKILL');
-    return;
-  }
-  const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-    windowsHide: true,
-    stdio: 'ignore',
-  });
-  const fallback = () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  };
-  killer.once('error', fallback);
-  killer.once('exit', (code) => { if (code !== 0) fallback(); });
-}
+const TIMEOUT_RESPAWN_BACKOFF_MS = 500;
+// Upper bound on how long a killed worker may block a respawn if its exit is never observed.
+const STOP_WAIT_MAX_MS = 5_000;
 
 /**
  * Persistent stdio JSON-lines client for scripts/silero-vad-worker.py.
@@ -75,10 +26,12 @@ export class SileroVadStdioProvider {
   #pending = new Map();
   #id = 0;
   #closed;
-  #stderrRing = [];
+  #stderrRing = new StderrRing();
   #warnings = 0;
   #lastWarnAt = -Infinity;
   #retryAt = 0;
+  // Resolves once a stopped worker has exited (or the bounded fallback elapsed).
+  #stopping = null;
 
   constructor(config, { launch = spawn, warn = (message) => console.warn(message) } = {}) {
     this.config = config;
@@ -86,18 +39,8 @@ export class SileroVadStdioProvider {
     this.warn = warn;
   }
 
-  #pushStderr(line) {
-    const clean = String(line ?? '').replace(/[\r\n]+/g, ' ').trim();
-    if (!clean) return;
-    const clipped = clean.length > STDERR_LINE_MAX_CHARS
-      ? `${clean.slice(0, STDERR_LINE_MAX_CHARS)}…`
-      : clean;
-    this.#stderrRing.push(clipped);
-    if (this.#stderrRing.length > STDERR_RING_MAX_LINES) this.#stderrRing.shift();
-  }
-
   getRecentStderr() {
-    return [...this.#stderrRing];
+    return this.#stderrRing.snapshot();
   }
 
   get warningCount() {
@@ -109,7 +52,7 @@ export class SileroVadStdioProvider {
     const now = performance.now();
     if (now - this.#lastWarnAt < WARN_INTERVAL_MS) return;
     this.#lastWarnAt = now;
-    const tail = this.#stderrRing.at(-1);
+    const tail = this.#stderrRing.last;
     this.warn(`[silero-vad] ${reason}; falling back to energy VAD (${this.#warnings} frame(s) so far)${tail ? `; worker: ${tail}` : ''}`);
   }
 
@@ -157,7 +100,7 @@ export class SileroVadStdioProvider {
     let errLines = null;
     if (child.stderr) {
       errLines = createInterface({ input: child.stderr, crlfDelay: Infinity });
-      errLines.on('line', (line) => this.#pushStderr(line));
+      errLines.on('line', (line) => this.#stderrRing.push(line));
     }
 
     const failed = () => {
@@ -184,6 +127,15 @@ export class SileroVadStdioProvider {
     if (worker.stopping) return worker.stopping;
     worker.stopping = worker.closed.promise;
     if (this.#worker === worker) this.#worker = null;
+    // Remember the shutdown so no replacement is spawned while this child is still exiting.
+    const gate = deferred();
+    const fallback = setTimeout(() => gate.resolve(), this.config.stopWaitMaxMs ?? STOP_WAIT_MAX_MS);
+    fallback.unref?.();
+    void worker.stopping.then(() => { clearTimeout(fallback); gate.resolve(); }, () => { clearTimeout(fallback); gate.resolve(); });
+    const tracked = gate.promise.then(() => {
+      if (this.#stopping === tracked) this.#stopping = null;
+    });
+    this.#stopping = tracked;
     if (graceful) {
       const timer = setTimeout(() => forceStop(worker.child), 750);
       timer.unref?.();
@@ -198,12 +150,18 @@ export class SileroVadStdioProvider {
   // Returns a ready worker, or null while the worker is still loading / backing off,
   // so live audio frames never wait for a cold start.
   async #getWorker(signal, waitUntilReady) {
+    if (this.#stopping) {
+      // Live frames never wait: fall back to energy VAD until the old worker has exited.
+      if (!waitUntilReady) return null;
+      await waitFor(this.#stopping, signal);
+    }
     if (this.#worker?.stopping) {
       if (!waitUntilReady) return null;
       await waitFor(this.#worker.stopping, signal);
     }
     signal.throwIfAborted();
     if (!this.#worker) {
+      if (this.#stopping) return null;
       if (!waitUntilReady && performance.now() < this.#retryAt) return null;
       this.#worker = this.#spawn();
     }
@@ -227,6 +185,11 @@ export class SileroVadStdioProvider {
     } finally {
       timeout.clear();
     }
+  }
+
+  #timeoutBackoffMs() {
+    const configured = this.config.retryDelayMs;
+    return Number.isFinite(configured) && configured >= 0 ? configured : TIMEOUT_RESPAWN_BACKOFF_MS;
   }
 
   isWarm() {
@@ -292,7 +255,7 @@ export class SileroVadStdioProvider {
       this.#warnFallback(timedOut ? `frame scoring timed out after ${this.config.timeoutMs} ms` : `frame scoring failed (${error?.kind || error?.name || 'error'})`);
       if (worker && !worker.stopping && (timedOut || worker.child.exitCode !== null)) {
         // A stalled or broken worker is killed; the next frame lazily spawns a fresh one.
-        this.#retryAt = performance.now() + (timedOut ? 0 : RESPAWN_BACKOFF_MS);
+        this.#retryAt = performance.now() + (timedOut ? this.#timeoutBackoffMs() : RESPAWN_BACKOFF_MS);
         void this.#stop(worker, false).catch(() => {});
       }
       return null;

@@ -24,6 +24,8 @@ const UTTERANCE_FADE_SAMPLES = Math.round(OUTPUT_RATE * 0.008); // 8 ms micro fa
 const UTTERANCE_FADE_BYTES = UTTERANCE_FADE_SAMPLES * 2;
 const INTER_SENTENCE_PAUSE = Buffer.alloc(Math.round(OUTPUT_RATE * 0.06) * 2); // 60 ms natural breath
 const PREVIEW_TEXT = 'Hello. This is a local voice gateway audio preview.';
+const MAX_PENDING_AUDIO_FRAMES = 3;
+const ABANDONED = Symbol('abandoned');
 
 async function* fadeUtterancePcm(source) {
   let fadeInDone = 0;
@@ -97,7 +99,15 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   const sileroThreshold = Number.isFinite(config.vadProvider?.threshold) ? config.vadProvider.threshold : 0.5;
   const noiseFilterEnabled = config.transcriptNoiseFilter !== false;
   const cleanTranscript = (text) => filterFinalTranscript(text, { enabled: noiseFilterEnabled });
-  let audioChain = Promise.resolve();
+  // Ordered inbound queue for the optional neural VAD path. Audio frames and control
+  // messages are applied in arrival order, but a frame never waits for a slow neural
+  // score while later frames pile up (backlog > MAX_PENDING_AUDIO_FRAMES) or while a
+  // control message is waiting behind it: such frames use the energy decision instead.
+  const inbound = [];
+  let pumping = false;
+  let pendingAudioFrames = 0;
+  let abandonScore = null;
+  let vadReleased = false;
   const recent = [];
   const history = new ConversationHistory(config.systemPrompt, config.historyTurns);
   const configuredSessionId = String(config?.llm?.sessionId ?? config?.llm?.hook?.sessionId ?? '').trim();
@@ -132,7 +142,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       .then(text=>{
         if (probe !== item || item.stale) return;
         if (text) item.text = text;
-        if (features.has('endpoint')) vad.endFrames = endpointFrames(text);
+        if (features.has('endpoint')) vad.endFrames = endpointFrames(cleanTranscript(text));
       }).catch(()=>{ if (probe === item && !item.stale) vad.endFrames = defaultEnd; });
   }
 
@@ -742,15 +752,71 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     });
   }
 
-  async function receiveAudioScored(packet) {
-    let neuralVoiced;
-    if (packet.length === FRAME_BYTES || packet.length === FRAME_BYTES + MIC_HEADER_BYTES
-      || packet.length === FRAME_BYTES + MIC_EXT_HEADER_BYTES) {
-      const offset = packet.length - FRAME_BYTES;
-      const probability = await vadScorer.score(connId, packet.subarray(offset));
-      if (typeof probability === 'number') neuralVoiced = probability >= sileroThreshold;
+  function releaseVad() {
+    if (!vadScorer || vadReleased) return;
+    vadReleased = true;
+    void vadScorer.release(connId).catch(() => {});
+  }
+
+  // Mirrors the header checks in receiveAudio so malformed packets are rejected
+  // there (1003) without spending a neural scoring call first.
+  function scorablePacket(packet) {
+    if (packet.length === FRAME_BYTES) return true;
+    if (packet.length === FRAME_BYTES + MIC_EXT_HEADER_BYTES) {
+      return packet[0] <= 1 && packet[1] === MIC_EXT_HEADER_VERSION;
     }
-    receiveAudio(packet, neuralVoiced);
+    if (packet.length === FRAME_BYTES + MIC_HEADER_BYTES) return packet[0] <= 1 && packet[1] === 0;
+    return false;
+  }
+
+  function abandonPendingScore() {
+    abandonScore?.();
+  }
+
+  async function scoreFrame(packet) {
+    let abandon;
+    const abandoned = new Promise((resolve) => { abandon = () => resolve(ABANDONED); });
+    abandonScore = abandon;
+    try {
+      const offset = packet.length - FRAME_BYTES;
+      const probability = await Promise.race([
+        Promise.resolve().then(() => vadScorer.score(connId, packet.subarray(offset))).catch(() => null),
+        abandoned,
+      ]);
+      return typeof probability === 'number' ? probability >= sileroThreshold : undefined;
+    } finally {
+      if (abandonScore === abandon) abandonScore = null;
+    }
+  }
+
+  async function pumpInbound() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (inbound.length) {
+        const item = inbound.shift();
+        if (item.kind === 'control') {
+          if (!closed) handleControl(item.text);
+          continue;
+        }
+        let neuralVoiced;
+        try {
+          const controlWaiting = inbound.some((entry) => entry.kind === 'control');
+          const backlog = pendingAudioFrames > MAX_PENDING_AUDIO_FRAMES;
+          if (!closed && !controlWaiting && !backlog && scorablePacket(item.packet)) {
+            neuralVoiced = await scoreFrame(item.packet);
+          }
+        } finally {
+          pendingAudioFrames -= 1;
+        }
+        if (!closed) receiveAudio(item.packet, neuralVoiced);
+      }
+    } catch {
+      // Keep the session alive; a failed frame must not stall later messages.
+    } finally {
+      pumping = false;
+      if (inbound.length) void pumpInbound();
+    }
   }
 
   socket.on('message', (data, binary) => {
@@ -760,14 +826,19 @@ export function attachSession(socket, config, adapters, handshake = {}) {
         receiveAudio(data);
         return;
       }
-      const packet = Buffer.from(data);
-      audioChain = audioChain.then(() => (closed ? undefined : receiveAudioScored(packet))).catch(() => {});
+      pendingAudioFrames += 1;
+      inbound.push({ kind: 'audio', packet: Buffer.from(data) });
+      if (pendingAudioFrames > MAX_PENDING_AUDIO_FRAMES) abandonPendingScore();
+      void pumpInbound();
       return;
     }
     if (vadScorer) {
-      // Keep control messages ordered behind audio frames still waiting for a neural score.
-      const text = data.toString();
-      audioChain = audioChain.then(() => { if (!closed) handleControl(text); }).catch(() => {});
+      // Control messages keep arrival order relative to earlier audio, but a frame
+      // still waiting for a neural score is released to the energy decision so
+      // playback:reject, barge:expire, history:clear, playback:done etc. run promptly.
+      inbound.push({ kind: 'control', text: data.toString() });
+      abandonPendingScore();
+      void pumpInbound();
       return;
     }
     handleControl(data.toString());
@@ -837,7 +908,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     recent.length = 0;
     const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
-    if (vadScorer) void vadScorer.release(connId).catch(() => {});
+    releaseVad();
   });
 
   socket.on('error', () => {
@@ -847,7 +918,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     recent.length = 0;
     const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
-    if (vadScorer) void vadScorer.release(connId).catch(() => {});
+    releaseVad();
   });
 
   send({

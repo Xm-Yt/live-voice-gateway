@@ -6,59 +6,17 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { INPUT_RATE } from '../audio/vad.mjs';
 import { ProviderError } from '../provider-error.mjs';
+import {
+  createTimeoutSignal, deferred, forceStop, pythonEnvironment, StderrRing, waitFor,
+} from './stdio-worker-utils.mjs';
 import { l2Normalize, SpeakerStore } from '../speaker/store.mjs';
 import { wavFromPcm } from './wav.mjs';
 
-const STDERR_RING_MAX_LINES = 32;
-const STDERR_LINE_MAX_CHARS = 256;
 const DEFAULT_MAX_QUEUE = 4;
 const MOCK_FREQUENCIES = [
   140, 210, 300, 410, 540, 690, 860, 1050,
   1260, 1500, 1780, 2100, 2450, 2850, 3300, 3800,
 ];
-
-function deferred() {
-  let resolve;
-  let reject;
-  const promise = new Promise((accept, fail) => { resolve = accept; reject = fail; });
-  return { promise, resolve, reject };
-}
-
-function waitFor(promise, signal) {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise((resolve, reject) => {
-    const aborted = () => reject(signal.reason);
-    signal.addEventListener('abort', aborted, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', aborted));
-  });
-}
-
-// AbortSignal.timeout() uses an unref'd timer, so a pending request would not
-// keep the event loop alive by itself. Use a referenced timer and clear it in finally.
-function createTimeoutSignal(ms) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
-  }, ms);
-  return { signal: controller.signal, clear: () => clearTimeout(timer) };
-}
-
-function forceStop(child) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
-  if (process.platform !== 'win32') {
-    child.kill('SIGKILL');
-    return;
-  }
-  const killer = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-    windowsHide: true,
-    stdio: 'ignore',
-  });
-  const fallback = () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-  };
-  killer.once('error', fallback);
-  killer.once('exit', (code) => { if (code !== 0) fallback(); });
-}
 
 async function discardTempWav(directory, path) {
   for (let attempt = 0; ; attempt += 1) {
@@ -114,16 +72,11 @@ export function extractMockEmbedding(pcm, sampleRate = INPUT_RATE) {
 }
 
 function speakerPythonEnv(config) {
-  const allowed = /^(?:path|systemroot|windir|systemdrive|pathext|temp|tmp|lang|lc_all|ld_library_path|cuda_visible_devices)$/iu;
-  return {
-    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name))),
-    PYTHONIOENCODING: 'utf-8',
-    PYTHONUNBUFFERED: '1',
-    PYTHONDONTWRITEBYTECODE: '1',
+  return pythonEnvironment({
     SPEAKER_BACKEND: config.backend || 'sherpa-onnx',
     ...(config.model ? { SPEAKER_MODEL: config.model } : {}),
     ...(config.device ? { SPEAKER_DEVICE: config.device } : {}),
-  };
+  });
 }
 
 export class StdioSpeakerExtractor {
@@ -133,7 +86,7 @@ export class StdioSpeakerExtractor {
   #queued = 0;
   #id = 0;
   #closed;
-  #stderrRing = [];
+  #stderrRing = new StderrRing();
 
   constructor(config, { launch = spawn, tempRoot = tmpdir() } = {}) {
     this.config = config;
@@ -141,18 +94,8 @@ export class StdioSpeakerExtractor {
     this.tempRoot = tempRoot;
   }
 
-  #pushStderr(line) {
-    const clean = String(line ?? '').replace(/[\r\n]+/g, ' ').trim();
-    if (!clean) return;
-    const clipped = clean.length > STDERR_LINE_MAX_CHARS
-      ? `${clean.slice(0, STDERR_LINE_MAX_CHARS)}…`
-      : clean;
-    this.#stderrRing.push(clipped);
-    if (this.#stderrRing.length > STDERR_RING_MAX_LINES) this.#stderrRing.shift();
-  }
-
   getRecentStderr() {
-    return [...this.#stderrRing];
+    return this.#stderrRing.snapshot();
   }
 
   #spawn() {
@@ -204,7 +147,7 @@ export class StdioSpeakerExtractor {
     let errLines = null;
     if (child.stderr) {
       errLines = createInterface({ input: child.stderr, crlfDelay: Infinity });
-      errLines.on('line', (line) => this.#pushStderr(line));
+      errLines.on('line', (line) => this.#stderrRing.push(line));
     }
 
     const failed = () => {
