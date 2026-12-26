@@ -6,6 +6,10 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ProviderError } from '../provider-error.mjs';
 
+const STDERR_RING_MAX_LINES = 32;
+const STDERR_LINE_MAX_CHARS = 256;
+const DEFAULT_MAX_QUEUE = 4;
+
 function deferred() {
   let resolve;
   let reject;
@@ -69,8 +73,10 @@ export class SenseVoiceStt {
   #worker = null;
   #closing = new AbortController();
   #queue = Promise.resolve();
+  #queued = 0;
   #id = 0;
   #closed;
+  #stderrRing = [];
 
   constructor(config, wavFromPcm, { launch = spawn, tempRoot = tmpdir() } = {}) {
     this.config = config;
@@ -79,13 +85,29 @@ export class SenseVoiceStt {
     this.tempRoot = tempRoot;
   }
 
+  #pushStderr(line) {
+    const clean = String(line ?? '').replace(/[\r\n]+/g, ' ').trim();
+    if (!clean) return;
+    const clipped = clean.length > STDERR_LINE_MAX_CHARS
+      ? `${clean.slice(0, STDERR_LINE_MAX_CHARS)}…`
+      : clean;
+    this.#stderrRing.push(clipped);
+    if (this.#stderrRing.length > STDERR_RING_MAX_LINES) {
+      this.#stderrRing.shift();
+    }
+  }
+
+  getRecentStderr() {
+    return [...this.#stderrRing];
+  }
+
   #spawn() {
     let child;
     try {
       child = this.launch(this.config.python, ['-B', this.config.script, '--serve'], {
         windowsHide: true,
         env: pythonEnvironment(this.config.modelDir),
-        stdio: ['pipe', 'pipe', 'ignore'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch {
       throw new ProviderError('stt_worker');
@@ -96,6 +118,7 @@ export class SenseVoiceStt {
       worker.ready.reject(new ProviderError('timeout'));
       this.#stop(worker, false);
     }, this.config.readyTimeoutMs);
+    startup.unref?.();
 
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on('line', (line) => {
@@ -112,6 +135,12 @@ export class SenseVoiceStt {
       else pending.reject(new ProviderError(Object.hasOwn(message, 'error') ? 'stt_recognizer' : 'protocol'));
     });
 
+    let errLines = null;
+    if (child.stderr) {
+      errLines = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      errLines.on('line', (line) => this.#pushStderr(line));
+    }
+
     const failed = () => {
       const error = new ProviderError('stt_worker');
       worker.ready.reject(error);
@@ -121,6 +150,7 @@ export class SenseVoiceStt {
     child.once('error', failed);
     child.once('close', () => {
       lines.close();
+      errLines?.close();
       clearTimeout(startup);
       if (this.#worker === worker) this.#worker = null;
       failed();
@@ -132,8 +162,10 @@ export class SenseVoiceStt {
   #stop(worker, graceful) {
     if (worker.stopping) return worker.stopping;
     worker.stopping = worker.closed.promise;
+    if (this.#worker === worker) this.#worker = null;
     if (graceful) {
       const timer = setTimeout(() => forceStop(worker.child), 750);
+      timer.unref?.();
       void worker.stopping.then(() => clearTimeout(timer));
       if (worker.child.stdin.writable) worker.child.stdin.end('{"exit":true}\n');
     } else {
@@ -159,7 +191,18 @@ export class SenseVoiceStt {
   }
 
   async transcribe(pcm, signal, onResult) {
-    const limited = AbortSignal.any([signal, this.#closing.signal, AbortSignal.timeout(this.config.timeoutMs)]);
+    const maxQueue = Number.isInteger(this.config.maxQueue) && this.config.maxQueue > 0
+      ? this.config.maxQueue
+      : DEFAULT_MAX_QUEUE;
+    if (this.#queued >= maxQueue) {
+      throw new ProviderError('busy');
+    }
+    this.#queued += 1;
+
+    const timeoutSignal = AbortSignal.timeout(this.config.timeoutMs);
+    const limited = signal
+      ? AbortSignal.any([signal, this.#closing.signal, timeoutSignal])
+      : AbortSignal.any([this.#closing.signal, timeoutSignal]);
     const queuedAt = performance.now();
     const coldStart = !this.isWarm();
     const previous = this.#queue;
@@ -171,7 +214,7 @@ export class SenseVoiceStt {
       limited.throwIfAborted();
       const queueWaitMs = Math.round(performance.now() - queuedAt);
       const reqStartAt = performance.now();
-      return await this.#request(worker, pcm, limited, () => {
+      return await this.#request(worker, pcm, limited, timeoutSignal, () => {
         onResult?.({
           coldStart,
           queueWaitMs,
@@ -179,18 +222,24 @@ export class SenseVoiceStt {
         });
       });
     } catch (error) {
-      if (limited.reason?.name === 'TimeoutError') throw new ProviderError('timeout');
+      if (timeoutSignal.aborted || limited.reason?.name === 'TimeoutError') {
+        throw new ProviderError('timeout');
+      }
       throw error;
     } finally {
+      this.#queued -= 1;
       ticket.resolve();
     }
   }
 
-  async #request(worker, pcm, signal, onResult) {
+  async #request(worker, pcm, signal, timeoutSignal, onResult) {
     if (!pcm.length || pcm.length % 2) throw new ProviderError('protocol');
     let directory;
     let path;
     let request;
+    let completed = false;
+    let waitForWorkerExit = null;
+    let shouldRespawn = false;
     try {
       try {
         directory = await mkdtemp(join(this.tempRoot, 'voice-gateway-sv-'));
@@ -205,11 +254,30 @@ export class SenseVoiceStt {
       worker.pending = { id, resolve: request.resolve, reject: request.reject };
       worker.child.stdin.write(JSON.stringify({ id, wav_path: path }) + '\n');
       const text = await waitFor(request.promise, signal);
+      completed = true;
       onResult?.();
       return text;
+    } catch (error) {
+      if (!completed && worker.pending?.resolve === request?.resolve) {
+        shouldRespawn = Boolean(timeoutSignal?.aborted && !this.#closing.signal.aborted);
+        waitForWorkerExit = this.#stop(worker, false);
+      }
+      throw error;
     } finally {
       if (worker.pending?.resolve === request?.resolve) worker.pending = null;
-      if (directory && path) await discardRecording(directory, path);
+      if (waitForWorkerExit) {
+        await waitForWorkerExit.catch(() => {});
+      }
+      if (directory && path) {
+        if (completed) {
+          await discardRecording(directory, path);
+        } else {
+          await discardRecording(directory, path).catch(() => {});
+        }
+      }
+      if (shouldRespawn && !this.#closing.signal.aborted) {
+        void this.#getWorker(this.#closing.signal).catch(() => {});
+      }
     }
   }
 

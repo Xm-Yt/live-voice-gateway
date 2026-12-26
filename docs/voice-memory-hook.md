@@ -26,6 +26,15 @@ There are two lifecycle hooks corresponding to the two phases of a voice turn:
     "conversation": "default:main",
     "turn_id": "turn_550e8400-e29b-41d4-a716-446655440000",
     "text": "What did we agree on yesterday?",
+    "speaker": {
+      "status": "identified",
+      "matched": true,
+      "speakerId": "owner",
+      "speakerName": "Alice",
+      "role": "owner",
+      "isOwner": true,
+      "score": 0.87
+    },
     "messages": [
       { "role": "user", "content": "Hi there" },
       { "role": "assistant", "content": "Hey! How is it going?" }
@@ -83,6 +92,15 @@ Because a user can interrupt the assistant mid-sentence, **only the actually pla
     "played_text": "First, we run the smoke tests in staging.",
     "interrupted": true,
     "reason": "interrupted",
+    "speaker": {
+      "status": "identified",
+      "matched": true,
+      "speakerId": "owner",
+      "speakerName": "Alice",
+      "role": "owner",
+      "isOwner": true,
+      "score": 0.87
+    },
     "spoken_ratio": 0.425,
     "at": 1764590000000
   }
@@ -93,8 +111,9 @@ Because a user can interrupt the assistant mid-sentence, **only the actually pla
 - `interrupted`: User barged in before playback finished.
 - `disconnected`: WebSocket closed during active turn.
 - `timeout`: Playback acknowledgement timed out.
-- `degraded`: Downlink packet drops occurred during playback.
+- `degraded`: Downlink packet drops or incomplete playback occurred.
 - `tts_fallback`: TTS failed and fell back to subtitle-only mode.
+- `error`: A pipeline stage (STT, LLM, or TTS) failed with an unrecoverable error during the turn.
 
 ### Response & Idempotency
 

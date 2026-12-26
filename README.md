@@ -14,7 +14,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-ff8fb8?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 ![OpenAI Compatible](https://img.shields.io/badge/OpenAI-STT%20%7C%20LLM%20%7C%20TTS-f472b6?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/License-MIT-fb7185?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.2.0-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
+[![Release](https://img.shields.io/badge/version-v0.3.0--rc.2-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
 
 **基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关**
 
@@ -88,8 +88,8 @@ OPENAI_API_KEY=your-api-key
 ### 4. 常见问题与排障
 
 - **非 `localhost` 访问无法获取麦克风权限**：现代浏览器的 `AudioWorklet` 与 `getUserMedia` 仅在安全上下文（`https://` 或 `http://localhost` / `http://127.0.0.1`）下可用；局域网或公网部署请通过反向代理启用 HTTPS（并对应使用 `wss://`）。
-- **跨域前端连接 `/voice` 被拒绝（403）**：在 `.env` 中将前端 Origin 加入 `VOICE_ALLOWED_ORIGINS`（逗号分隔）；若开启了 `VOICE_WS_SECRET`，客户端需携带有效 HMAC Ticket（`?ticket=...`）。
-- **端口冲突或本地校验**：可通过 `PORT` 与 `HOST` 调整监听地址；开发或提交前可运行 `npm test` 与 `npm run sanitize-check` 进行离线自检。
+- **跨域与反向代理配置**：在 `.env` 中可通过 `VOICE_ALLOWED_HOSTS`、`VOICE_PUBLIC_ORIGIN` 和 `VOICE_ALLOWED_ORIGINS` 配置反代域名与前端 Origin；非回环地址（如 `HOST=0.0.0.0`）默认要求设置 `VOICE_WS_SECRET`（除非显式设置 `VOICE_ALLOW_INSECURE_REMOTE=1`）；客户端支持通过 WebSocket 子协议 `lvgticket.<ticket>` 传票据（同时兼容 `?ticket=...`）。
+- **并发与离线自检**：通过 `VOICE_MAX_SESSIONS`（默认 `8`，超限返回 HTTP `503`）控制最大并发会话；支持 `npm run bench` 运行离线基准测试，开发或提交前可运行 `npm run sanitize-check`、`npm run check:syntax` 与 `npm test` 进行自检。
 
 <br />
 
@@ -106,7 +106,8 @@ OPENAI_API_KEY=your-api-key
 | **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | 通过标准输入/输出 JSON 行启动本地 Python ASR 进程（`STT_PYTHON`、`STT_SCRIPT`） |
 | **TTS** (`TTS_PROVIDER`) | `openai` | 直接调用 OpenAI 兼容 `/audio/speech`（WAV 响应自动归一化为 24 kHz 单声道，默认 `gpt-4o-mini-tts` / `alloy`） |
 | **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | 流式接收 WAV 或原始 PCM16LE 音频并归一化为 24 kHz 单声道 |
-| **TTS** (`TTS_PROVIDER`) | `breeze` | 面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`） |
+| **TTS** (`TTS_PROVIDER`) | `breeze` | 面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`、`BREEZE_TOTAL_TIMEOUT_MS`） |
+| **Speaker** (`SPEAKER_MODE`) | `off` / `mock` / `stdio` / `webhook` | 可插拔双模式声纹识别（`SPEAKER_POLICY=label\|owner-only`，与 STT 并行，支持 `sherpa-onnx` CAM++ 与 `wespeaker` CUDA，仅存 L2 归一化 centroid，提供需认证的 `/speakers` 接口） |
 
 <br />
 

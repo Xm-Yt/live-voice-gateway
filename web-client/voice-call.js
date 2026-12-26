@@ -155,6 +155,7 @@
     let playbackTimer = null;
     let renewTimer = null;
     let droppedUplinkFrames = 0;
+    let droppedSilentUplinkFrames = 0;
     const latencyLog = [];
     let negotiated = false;
     const features = new Set();
@@ -406,10 +407,32 @@
       });
     }
 
+    function isSilentMicPacket(data) {
+      if (typeof data.silent === 'boolean') return data.silent;
+      if (data.muted === true) return true;
+      if (data.event?.type === 'start' || data.event?.type === 'end') return false;
+      const pkt = data.packet;
+      if (!pkt) return false;
+      let view;
+      if (pkt instanceof ArrayBuffer) {
+        if (pkt.byteLength <= 8) return true;
+        view = new DataView(pkt, 8);
+      } else if (ArrayBuffer.isView(pkt)) {
+        if (pkt.byteLength <= 8) return true;
+        view = new DataView(pkt.buffer, pkt.byteOffset + 8, pkt.byteLength - 8);
+      } else {
+        return false;
+      }
+      for (let off = 0; off + 1 < view.byteLength; off += 2) {
+        if (Math.abs(view.getInt16(off, true)) >= 16) return false;
+      }
+      return true;
+    }
+
     function handleWorkletMessage(data, gen = callSeq) {
       if (!data || !isCurrentCall(gen) || callState === 'idle' || callState === 'error') return;
       if (data.type === 'mic') {
-        if (muted || !socket || socket.readyState !== 1) return;
+        if (!socket || socket.readyState !== 1) return;
         if (typeof data.utteranceSeq === 'number' && data.utteranceSeq > latestUtteranceSeq) {
           latestUtteranceSeq = data.utteranceSeq;
         }
@@ -432,7 +455,7 @@
             awaitFinal(currentTurn, true);
             currentTurn = null;
           }
-          setState('listening');
+          setState(muted ? 'muted' : 'listening');
         } else if (data.event?.type === 'end') {
           if (data.event.accepted) {
             setState('thinking');
@@ -444,8 +467,12 @@
           const highWater = Number.isFinite(Number(uplinkHighWaterBytes)) && Number(uplinkHighWaterBytes) > 0
             ? Number(uplinkHighWaterBytes)
             : DEFAULT_UPLINK_HIGH_WATER_BYTES;
-          if (Number(socket.bufferedAmount || 0) > highWater) {
+          const hardLimit = highWater * 2;
+          const buffered = Number(socket.bufferedAmount || 0);
+          const silentFrame = isSilentMicPacket(data);
+          if (buffered > hardLimit || (buffered > highWater && silentFrame)) {
             droppedUplinkFrames += 1;
+            if (silentFrame) droppedSilentUplinkFrames += 1;
           } else {
             try { socket.send(data.packet); } catch { /* ignore */ }
           }
@@ -852,15 +879,16 @@
       let localSocket = null;
       try {
         let connectUrl = gatewayUrl;
-        if (boundConversation || wsTicket) {
+        if (boundConversation) {
           try {
             const parsedWs = new URL(gatewayUrl);
-            if (boundConversation) parsedWs.searchParams.set('conversation', boundConversation);
-            if (wsTicket) parsedWs.searchParams.set('ticket', wsTicket);
+            parsedWs.searchParams.set('conversation', boundConversation);
             connectUrl = parsedWs.href;
           } catch { /* keep raw url */ }
         }
-        localSocket = new WebSocketImpl(connectUrl);
+        localSocket = wsTicket
+          ? new WebSocketImpl(connectUrl, [`lvgticket.${wsTicket}`])
+          : new WebSocketImpl(connectUrl);
         localSocket.binaryType = 'arraybuffer';
         if (!isCurrentCall(gen)) {
           safeCloseSocket(localSocket);
@@ -940,7 +968,7 @@
       getBinding: () => ({ conversation: boundConversation, sessionId: boundSessionId }),
       getAudioSettings: () => ({...audioBridge?.deviceSettings}),
       getLatencyLog: () => latencyLog.map((item) => ({ ...item })),
-      getStats: () => ({ droppedUplinkFrames }),
+      getStats: () => ({ droppedUplinkFrames, droppedSilentUplinkFrames }),
       isMuted: () => muted,
       handleWorkletMessage,
       handleServerEvent,
@@ -992,7 +1020,11 @@
     }
 
     try {
-      context = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+      try {
+        context = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+      } catch {
+        context = new AudioCtx({ latencyHint: 'interactive' });
+      }
       await context.resume();
       if (isCancelled()) { dispose(); return { stop: dispose }; }
       await context.audioWorklet.addModule(workletUrl);

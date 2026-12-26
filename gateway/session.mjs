@@ -8,7 +8,7 @@ import {
   FRAME_BYTES, MAX_ONSET_FRAMES, MIC_HEADER_BYTES, OUTPUT_RATE,
   PRE_ROLL_FRAMES, validVadSettings, VoiceDetector,
 } from './audio/vad.mjs';
-import { ConversationHistory } from './history.mjs';
+import { ConversationHistory, heardSpokenParts } from './history.mjs';
 import { ProviderError, providerHint } from './providers/index.mjs';
 import { orderedSpeech } from './providers/tts-pipeline.mjs';
 
@@ -92,10 +92,13 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   const recent = [];
   const history = new ConversationHistory(config.systemPrompt, config.historyTurns);
   const configuredSessionId = String(config?.llm?.sessionId ?? config?.llm?.hook?.sessionId ?? '').trim();
-  const boundSessionId = (configuredSessionId && configuredSessionId !== 'voice-default')
-    ? configuredSessionId
-    : `voice-${randomUUID().slice(0, 12)}`;
   const boundConversation = String(handshake?.conversation || config?.llm?.conversation || 'default:main').trim() || 'default:main';
+  const connId = randomUUID().slice(0, 12);
+  const convSlug = boundConversation.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'main';
+  const sessionPrefix = (configuredSessionId && configuredSessionId !== 'voice-default')
+    ? configuredSessionId
+    : 'voice';
+  const boundSessionId = `${sessionPrefix}-${convSlug}-${connId}`;
   // One optional STT probe per utterance. Never send provisional text to generation.
   let probe = null;
   let defaultEnd = vad.endFrames;
@@ -178,6 +181,8 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   const features = new Set();
   const offered = config.features ?? [];
   let turnId = 0;
+  let conversationStarted = false;
+  let previewTurn = null;
   let previewOnly = false;
   let lastClientFrame = 0;
   let activeUtteranceSeq = 0;
@@ -200,10 +205,12 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     const hasDownlinkDrop = Number(turn.droppedDownlinkPackets || 0) > 0;
     const isDegraded = Boolean(incomplete || turn.ttsFallback || hasDownlinkDrop);
     const partial = Boolean(timedOut || isDegraded);
-    const reason = timedOut ? 'timeout' : (isDegraded ? 'degraded' : 'completed');
+    const reason = timedOut
+      ? 'timeout'
+      : (turn.ttsFallback ? 'tts_fallback' : (hasDownlinkDrop || incomplete ? 'degraded' : 'completed'));
     current = null;
     commitTurnOnce(turn, partial, reason);
-    if (history.record(turn, partial)) showHistory();
+    if (history.record(turn, false, reason)) showHistory();
   }
 
   function armPlaybackDoneTimer(turn) {
@@ -238,19 +245,22 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     turn.committed = true;
     const partial = interrupted || Boolean(turn.ttsFallback || turn.droppedDownlinkPackets);
     const terminalReason = reason || (partial ? 'interrupted' : 'completed');
-    const heard = [];
-    for (const part of turn.spoken) {
-      if (!part.complete || part.endSample > turn.playedSamples) break;
-      heard.push(part);
-    }
+    const heard = heardSpokenParts(turn);
     turn.spoken = heard;
     const playedText = heard.map(part => part.text).join(' ').trim();
-    turn.assistant = playedText;
+    if (terminalReason === 'tts_fallback') {
+      if (turn.fullAssistant === undefined && typeof turn.assistant === 'string' && turn.assistant.trim()) {
+        turn.fullAssistant = turn.assistant.trim();
+      }
+    } else {
+      turn.assistant = playedText;
+    }
     const totalSamples = turn.sentSamples + (turn.droppedSamples || 0);
     const spokenRatio = totalSamples ? turn.playedSamples / totalSamples : 0;
     const identity = {turn:turn.id, voiceTurnId:turn.voiceTurnId};
     if (negotiated) send({type:'turn:finalized', ...identity, playedText, interrupted:partial,
       reason:terminalReason, droppedDownlinkMs:(turn.droppedSamples || 0)/24,
+      ...(turn.speaker ? { speaker: turn.speaker } : {}),
       commitStatus:adapters.commitTurn ? 'pending' : 'disabled'});
     if (!adapters.commitTurn) return;
     const report = commitStatus => {
@@ -265,6 +275,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       played_text: playedText,
       interrupted: partial,
       reason: terminalReason,
+      ...(turn.speaker ? { speaker: turn.speaker } : {}),
       spoken_ratio: spokenRatio,
       at: turn.startedEpochMs,
     })).then(res => report(res?.ok && res.commitStatus === 'committed' ? (res.filtered ? 'filtered' : 'committed')
@@ -284,12 +295,14 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     current = null;
     previous.controller.abort();
     if (notify) send({ type: 'turn:cancel', turn: previous.id, voiceTurnId: previous.voiceTurnId });
-    if (interrupted) commitTurnOnce(previous, true, reason || 'interrupted');
-    if (interrupted && history.record(previous, true)) showHistory();
+    const terminalReason = reason || 'interrupted';
+    if (interrupted) commitTurnOnce(previous, true, terminalReason);
+    if (interrupted && history.record(previous, terminalReason === 'interrupted', terminalReason)) showHistory();
   }
 
   function belongs(turn) {
-    return current === turn && !turn.controller.signal.aborted;
+    if (!turn || turn.controller.signal.aborted) return false;
+    return turn.isPreview ? previewTurn === turn : current === turn;
   }
 
   function emit(turn, type, fields = {}) {
@@ -332,7 +345,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       const packet = Buffer.allocUnsafe(4 + pcmPart.length);
       packet.writeUInt32LE(turn.id, 0);
       pcmPart.copy(packet, 4);
-      if (!turn.sentSamples && !previewOnly) metric(turn, 'ttsFirst');
+      if (!turn.sentSamples && !turn.isPreview) metric(turn, 'ttsFirst');
       turn.sentSamples += pcmPart.length / 2;
       if (belongs(turn)) send(packet);
     }
@@ -340,6 +353,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
 
   function newTurn({ vadTailMs = 0 } = {}) {
     cueController.abort();
+    conversationStarted = true;
     const turn = {
       id: ++turnId,
       startedAt: performance.now(),
@@ -369,10 +383,31 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     return turn;
   }
 
+  function cancelPreview(notify = false) {
+    if (!previewTurn) return;
+    const prev = previewTurn;
+    previewTurn = null;
+    previewOnly = false;
+    prev.controller.abort();
+    if (notify) send({ type: 'turn:cancel', turn: prev.id, voiceTurnId: prev.voiceTurnId });
+  }
+
   async function startPreview() {
-    if (current || capturing || turnId || previewOnly) return;
+    if (current || capturing || previewTurn || previewOnly) return;
     previewOnly = true;
-    const turn = newTurn();
+    cueController.abort();
+    const turn = {
+      id: ++turnId,
+      isPreview: true,
+      startedAt: performance.now(),
+      startedEpochMs: Date.now(),
+      controller: new AbortController(),
+      sentSamples: 0,
+      playedSamples: 0,
+      spoken: [],
+      voiceTurnId: `preview_${randomUUID()}`,
+    };
+    previewTurn = turn;
     emit(turn, 'preview:begin');
     try {
       for await (const bytes of adapters.synthesize(PREVIEW_TEXT, turn.controller.signal)) {
@@ -381,7 +416,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       if (!turn.sentSamples) throw new ProviderError('empty');
       emit(turn, 'audio:end');
     } catch (error) {
-      if (current !== turn) return;
+      if (previewTurn !== turn || closed || turn.controller.signal.aborted) return;
       send({
         type: 'turn:error',
         turn: turn.id,
@@ -389,17 +424,47 @@ export function attachSession(socket, config, adapters, handshake = {}) {
         httpStatus: error?.httpStatus,
         hint: providerHint(error?.kind, error?.httpStatus),
       });
-      cancel(false);
+    } finally {
+      if (previewTurn === turn) previewTurn = null;
+      previewOnly = false;
     }
   }
 
   async function runTurn(turn, pcm) {
     const signal = turn.controller.signal;
     let sttDetail = turn.prepared?.detail ?? null;
-    const transcript = turn.prepared ? turn.prepared.text : await stage('STT', () => adapters.transcribe(pcm, signal, (info) => {
-      if (info && typeof info === 'object') sttDetail = info;
-    }));
-    signal.throwIfAborted();
+    const sttPromise = turn.prepared
+      ? Promise.resolve(turn.prepared.text)
+      : stage('STT', () => adapters.transcribe(pcm, signal, (info) => {
+          if (info && typeof info === 'object') sttDetail = info;
+        }));
+    const speakerPromise = typeof adapters.identifySpeaker === 'function'
+      ? Promise.resolve().then(() => adapters.identifySpeaker(pcm, signal))
+      : null;
+
+    let transcript;
+    let speaker = null;
+    if (speakerPromise) {
+      const [sttOutcome, speakerOutcome] = await Promise.allSettled([sttPromise, speakerPromise]);
+      signal.throwIfAborted();
+      if (sttOutcome.status === 'rejected') throw sttOutcome.reason;
+      transcript = sttOutcome.value;
+      speaker = speakerOutcome.status === 'fulfilled'
+        ? speakerOutcome.value
+        : {
+            status: 'error',
+            matched: false,
+            speakerId: 'unknown',
+            speakerName: 'Unknown',
+            role: 'unknown',
+            isOwner: false,
+            score: null,
+          };
+    } else {
+      transcript = await sttPromise;
+      signal.throwIfAborted();
+    }
+
     if (sttDetail) {
       turn.latency.coldStart = Boolean(sttDetail.coldStart);
       if (Number.isFinite(sttDetail.queueWaitMs)) turn.latency.sttQueueMs = sttDetail.queueWaitMs;
@@ -415,9 +480,38 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       return;
     }
 
+    if (speaker) {
+      turn.speaker = speaker;
+      const speakerPolicy = config?.speaker?.policy || 'label';
+      const shortFallback = config?.speaker?.shortFallback || 'allow';
+      if (speakerPolicy === 'owner-only') {
+        const allowed = (speaker.matched && speaker.isOwner)
+          || (speaker.status === 'short_audio' && shortFallback !== 'reject');
+        if (!allowed) {
+          const rejectReason = speaker.status === 'error'
+            ? 'verification_error'
+            : (speaker.status === 'short_audio' ? 'short_audio' : 'not_owner');
+          emit(turn, 'speaker:rejected', {
+            voiceTurnId: turn.voiceTurnId,
+            speakerId: speaker.speakerId,
+            speakerName: speaker.speakerName,
+            role: speaker.role,
+            score: speaker.score,
+            reason: rejectReason,
+          });
+          if (current === turn) current = null;
+          return;
+        }
+      }
+      emit(turn, 'speaker:identified', {
+        voiceTurnId: turn.voiceTurnId,
+        ...speaker,
+      });
+    }
+
     turn.user = transcript;
-    emit(turn, 'transcript', { text: transcript });
-    const messages = history.messages(transcript);
+    emit(turn, 'transcript', { text: transcript, ...(speaker ? { speaker } : {}) });
+    const messages = history.messages(transcript, speaker);
     const sentences = addAbortSignal(signal, new Readable({ objectMode: true, read() {} }));
     sentences.on('error', () => {});
     let receivedText = false;
@@ -450,6 +544,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
         sessionId: boundSessionId,
         conversation: boundConversation,
         text: transcript,
+        ...(speaker ? { speaker } : {}),
         onMeta,
       })) {
         signal.throwIfAborted();
@@ -516,7 +611,8 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       throw error;
     }
     if (!belongs(turn)) return;
-    turn.assistant = reply.trim();
+    turn.fullAssistant = reply.trim();
+    turn.assistant = turn.fullAssistant;
     emit(turn, 'latency:turn', {
       voiceTurnId: turn.voiceTurnId,
       memoryStatus: turn.memoryStatus,
@@ -529,11 +625,20 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   function receiveAudio(packet) {
     if (closed || socket.readyState !== WebSocket.OPEN) return;
     let pcm = packet;
-    let replyActive = Boolean(current);
+    let replyActive = Boolean(current || previewTurn);
     let packetUtteranceSeq = 0;
     if (packet.length === FRAME_BYTES + MIC_EXT_HEADER_BYTES && packet[0] <= 1 && packet[1] === MIC_EXT_HEADER_VERSION) {
       replyActive = packet[0] === 1;
-      lastClientFrame = packet.readUInt32LE(2);
+      const clientFrame = packet.readUInt32LE(2);
+      if (lastClientFrame > 0 && clientFrame > lastClientFrame + 1) {
+        send({
+          type: 'uplink:gap',
+          expected: lastClientFrame + 1,
+          received: clientFrame,
+          missed: clientFrame - lastClientFrame - 1,
+        });
+      }
+      lastClientFrame = clientFrame;
       packetUtteranceSeq = packet.readUInt16LE(6);
       if (packetUtteranceSeq > 0) activeUtteranceSeq = packetUtteranceSeq;
       pcm = packet.subarray(MIC_EXT_HEADER_BYTES);
@@ -549,6 +654,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     if (recent.length > PRE_ROLL_FRAMES + MAX_ONSET_FRAMES) recent.shift();
 
     if (vadEvent?.type === 'start') {
+      if (previewTurn) cancelPreview(true);
       if (candidate) cancel(true,true);
       if (features.has('recover') && current?.sentSamples && replyActive) pauseReply(activeUtteranceSeq || vadEvent.frame);
       else cancel(true,true);
@@ -627,7 +733,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   socket.on('message', (data, binary) => {
     if (closed) return;
     if (binary) {
-      if (!previewOnly) receiveAudio(data);
+      receiveAudio(data);
       return;
     }
     let message;
@@ -637,7 +743,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       socket.close(1003, 'Invalid control message');
       return;
     }
-    if (message?.type === 'capabilities' && message.version === 3 && !negotiated && !turnId) {
+    if (message?.type === 'capabilities' && message.version === 3 && !negotiated && !conversationStarted) {
       negotiated = true;
       for (const feature of offered) if (Array.isArray(message.features) && message.features.includes(feature)) features.add(feature);
       vad.adaptive = features.has('noise');
@@ -674,6 +780,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
         current.playedSamples = current.sentSamples;
       finishTurnPlayback(current, { timedOut: message.reason === 'timeout', incomplete: current.playedSamples !== current.sentSamples });
     } else if (message?.type === 'history:clear') {
+      cancelPreview();
       cancel(true);
       clearProbe();
       capturing = null;
@@ -687,6 +794,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   socket.on('close', () => {
     closed = true;
     cueController.abort();
+    cancelPreview();
     recent.length = 0;
     const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
@@ -695,6 +803,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   socket.on('error', () => {
     closed = true;
     cueController.abort();
+    cancelPreview();
     recent.length = 0;
     const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
@@ -709,6 +818,10 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       stt: config.stt.provider ?? config.stt.mode,
       llm: config.llm.provider ?? config.llm.mode,
       tts: config.tts.provider ?? config.tts.mode,
+    },
+    speaker: {
+      mode: config.speaker?.mode ?? 'off',
+      policy: config.speaker?.policy ?? 'label',
     },
   });
   showHistory();

@@ -1,29 +1,11 @@
-import { once } from 'node:events';
-import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ProviderError } from '../provider-error.mjs';
 
 const RETRY_DELAYS = [120, 220, 400, 700, 1200];
 const MIN_AUDIO_BYTES = 2000;
+const DEFAULT_TOTAL_TIMEOUT_MS = 60_000;
 const WAV_TYPES = new Set(['audio/wav', 'audio/wave', 'audio/x-wav', 'audio/vnd.wave']);
 const COMPRESSED_TYPES = new Set(['audio/mpeg', 'audio/ogg', 'audio/opus', 'audio/aac', 'audio/flac']);
-
-export async function probeBreezePort(url, signal) {
-  signal.throwIfAborted();
-  const limited = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
-  const socket = createConnection({
-    host: url.hostname.replace(/^\[|\]$/g, ''),
-    port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)),
-  });
-  try {
-    await once(socket, 'connect', { signal: limited });
-  } catch {
-    signal.throwIfAborted();
-    throw new ProviderError(limited.aborted ? 'probe_timeout' : 'unreachable');
-  } finally {
-    socket.destroy();
-  }
-}
 
 function makeForm(config, text) {
   const form = new FormData();
@@ -81,9 +63,18 @@ async function* readBreezeAudio(response, metadata) {
 export async function* breezeCloneSpeech(config, text, signal, metadata) {
   const utterance = text.trim();
   if (!utterance) return;
+  const totalTimeoutMs = Number.isFinite(Number(config.totalTimeoutMs)) && Number(config.totalTimeoutMs) > 0
+    ? Number(config.totalTimeoutMs)
+    : DEFAULT_TOTAL_TIMEOUT_MS;
+  const totalDeadline = AbortSignal.timeout(totalTimeoutMs);
+  const totalSignal = signal ? AbortSignal.any([signal, totalDeadline]) : totalDeadline;
+
   for (const wait of RETRY_DELAYS) {
-    signal.throwIfAborted();
-    const limited = AbortSignal.any([signal, AbortSignal.timeout(config.timeoutMs)]);
+    signal?.throwIfAborted();
+    if (totalDeadline.aborted) throw new ProviderError('timeout');
+    const attemptMs = Math.min(config.timeoutMs || totalTimeoutMs, totalTimeoutMs);
+    const attemptDeadline = AbortSignal.timeout(attemptMs);
+    const limited = AbortSignal.any([totalSignal, attemptDeadline]);
     try {
       const response = await fetch(config.url, {
         method: 'POST',
@@ -105,15 +96,23 @@ export async function* breezeCloneSpeech(config, text, signal, metadata) {
         throw new ProviderError(kind, response.status);
       }
     } catch (error) {
-      signal.throwIfAborted();
-      if (limited.aborted) throw new ProviderError('timeout');
+      signal?.throwIfAborted();
+      if (totalDeadline.aborted || attemptDeadline.aborted || limited.aborted) {
+        throw new ProviderError('timeout');
+      }
       if (error instanceof ProviderError) throw error;
       const cause = error?.cause?.code;
       throw new ProviderError(
         ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND'].includes(cause) ? 'unreachable' : 'network',
       );
     }
-    await delay(wait, undefined, { signal });
+    try {
+      await delay(wait, undefined, { signal: totalSignal });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (totalDeadline.aborted) throw new ProviderError('timeout');
+      throw error;
+    }
   }
   throw new ProviderError('busy', 409);
 }

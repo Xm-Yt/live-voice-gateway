@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0-rc.2] - 2026-12-25
+
+### Added
+- Reverse-proxy and security controls: `VOICE_ALLOWED_HOSTS`, `VOICE_PUBLIC_ORIGIN`, fail-closed non-loopback binding (overridable via `VOICE_ALLOW_INSECURE_REMOTE=1`), WebSocket subprotocol `lvgticket.<ticket>` (with `?ticket=` fallback), and `VOICE_MAX_SESSIONS` (default 8, returning HTTP `503` when exceeded).
+- Dynamic AudioWorklet resampling using global `sampleRate` (preserving the 48 kHz fast path while supporting 44.1 kHz and other rates), continuous all-zero muted frames, congestion silent-frame shedding, and server `uplink:gap` sequence-jump notifications.
+- Custom LLM provider loading via `registerLlmProvider()` and `VOICE_LLM_PLUGIN`, bounded SenseVoice stderr ring buffer + timeout kill/respawn + post-exit temp WAV cleanup + `SENSEVOICE_MAX_QUEUE`, `BREEZE_TOTAL_TIMEOUT_MS` (default 60s), and `npm run bench`.
+- Pluggable dual-mode speaker recognition (`SPEAKER_MODE=off|mock|stdio|webhook`, `SPEAKER_POLICY=label|owner-only`, parallel execution with STT via `Promise.allSettled`, `SPEAKER_MIN_DURATION_MS=1200` short-speech fallback, vector-only L2-normalized centroid storage in `./data/speakers.json` with atomic writes, Python worker supporting `sherpa-onnx` CAM++ and `wespeaker` CUDA, and authenticated `/speakers` list/enroll/delete endpoints).
+
+### Fixed
+- Extracted inline `<script>` from `web-client/index.html` into `web-client/app.js` and registered `/app.js` in `ASSETS` while preserving strict `script-src 'self'` CSP.
+- Fixed `LLM_PROVIDER` vs `LLM_MODE` precedence and aligned `.env.example` (`LLM_PROVIDER=generic`).
+- Isolated `preview:start` into an independent preview turn reset in `finally` so mic audio and v3 capability negotiation are never permanently broken.
+- Validated ticket `conversation` before consuming nonce in `verifyVoiceWsTicket`.
+- Distinguished true user interruptions from timeout/degraded/fallback turns in `ConversationHistory` and unified `part.complete` filtering via `heardSpokenParts`.
+- Aligned memory hook `reason` (`tts_fallback`, documented `error`), isolated `session_id` per conversation and connection, and removed unused `probeBreezePort`.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

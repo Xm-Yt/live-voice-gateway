@@ -1,8 +1,14 @@
+import { existsSync, statSync } from 'node:fs';
+import { extname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ProviderError } from '../provider-error.mjs';
 
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const BUILTIN_LLM_PROVIDERS = new Set(['generic', 'openai', 'webhook', 'mock']);
 const authHeaders = (key) => (key ? { Authorization: `Bearer ${key}` } : {});
 const customProviders = new Map();
+const loadedPlugins = new Set();
 
 /**
  * Register a custom pluggable LLM provider.
@@ -15,6 +21,44 @@ export function registerLlmProvider(name, factory) {
     throw new TypeError('registerLlmProvider requires a provider name and factory function');
   }
   customProviders.set(key, factory);
+}
+
+export function hasLlmProvider(name) {
+  const key = String(name ?? '').trim();
+  return Boolean(key && customProviders.has(key));
+}
+
+export function unregisterLlmProvider(name) {
+  const key = String(name ?? '').trim();
+  return customProviders.delete(key);
+}
+
+export function listLlmProviders() {
+  return [...customProviders.keys()];
+}
+
+export async function loadLlmPlugin(pluginSpec, expectedProvider = '', baseDir = ROOT) {
+  const raw = String(pluginSpec ?? '').trim();
+  if (!raw) return;
+  const resolved = resolve(baseDir, raw);
+  const ext = extname(resolved).toLowerCase();
+  if (!['.mjs', '.js'].includes(ext) || !existsSync(resolved) || !statSync(resolved).isFile()) {
+    throw new Error(`VOICE_LLM_PLUGIN must point to an existing .mjs or .js file: ${raw}`);
+  }
+  const url = pathToFileURL(resolved).href;
+  const mod = await import(url);
+  if (typeof mod.register === 'function') {
+    await mod.register(registerLlmProvider);
+  } else if (mod.default && typeof mod.default === 'object' && typeof mod.default.name === 'string' && typeof mod.default.create === 'function') {
+    registerLlmProvider(mod.default.name, mod.default.create);
+  } else if (typeof mod.name === 'string' && typeof mod.createProvider === 'function') {
+    registerLlmProvider(mod.name, mod.createProvider);
+  } else if (typeof mod.name === 'string' && typeof mod.default === 'function') {
+    registerLlmProvider(mod.name, mod.default);
+  } else if (typeof mod.default === 'function' && expectedProvider && !BUILTIN_LLM_PROVIDERS.has(expectedProvider)) {
+    registerLlmProvider(expectedProvider, mod.default);
+  }
+  loadedPlugins.add(resolved);
 }
 
 async function post(url, body, headers, signal) {
@@ -138,6 +182,7 @@ async function* webhookTurnStream(config, messages, signal, options = {}) {
     session_id: options.sessionId || config.sessionId,
     ...(options.conversation ? { conversation: options.conversation } : {}),
     ...(options.turnId ? { turn_id: options.turnId } : {}),
+    ...(options.speaker ? { speaker: options.speaker } : {}),
     text,
     messages: historyMessages,
     max_tokens: config.maxTokens,
@@ -188,6 +233,7 @@ export async function commitVoiceTurnWebhook(hookConfig, payload) {
     played_text: payload.played_text,
     interrupted: Boolean(payload.interrupted),
     ...(payload.reason ? { reason: payload.reason } : {}),
+    ...(payload.speaker ? { speaker: payload.speaker } : {}),
     spoken_ratio: payload.spoken_ratio,
     ...(Number.isFinite(Number(payload.at)) ? { at: Math.round(Number(payload.at)) } : {}),
   });
@@ -247,13 +293,24 @@ export async function commitVoiceTurnWebhook(hookConfig, payload) {
 }
 
 export function createLlmProvider(config, withDeadline) {
-  if (customProviders.has(config.provider)) {
-    return customProviders.get(config.provider)(config, { withDeadline, commitVoiceTurnWebhook });
-  }
-
   const commitHook = config.hook?.commitUrl
     ? (payload) => commitVoiceTurnWebhook(config.hook, payload)
     : undefined;
+
+  if (customProviders.has(config.provider)) {
+    const custom = customProviders.get(config.provider)(config, { withDeadline, commitVoiceTurnWebhook });
+    if (!custom || typeof custom.generate !== 'function') {
+      throw new Error(`Custom LLM provider "${config.provider}" must return an object with a generate() function`);
+    }
+    return {
+      generate: custom.generate,
+      commitTurn: custom.commitTurn ?? commitHook,
+    };
+  }
+
+  if (config.mode === 'custom') {
+    throw new Error(`Custom LLM provider "${config.provider}" is not registered`);
+  }
 
   if (config.mode === 'mock' || config.provider === 'mock') {
     return {

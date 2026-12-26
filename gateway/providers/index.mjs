@@ -9,11 +9,14 @@ import { createLlmProvider } from './llm.mjs';
 import { openaiTranscribe } from './openai-stt.mjs';
 import { openaiSpeech } from './openai-tts.mjs';
 import { SenseVoiceStt } from './sensevoice-stdio.mjs';
+import { createSpeakerProvider } from './speaker.mjs';
 import { ttsRequest } from './tts-request.mjs';
 import { wavFromPcm } from './wav.mjs';
 
 export { ProviderError, providerHint } from '../provider-error.mjs';
-export { registerLlmProvider } from './llm.mjs';
+export { hasLlmProvider, listLlmProviders, loadLlmPlugin, registerLlmProvider, unregisterLlmProvider } from './llm.mjs';
+export { createSpeakerProvider } from './speaker.mjs';
+export { SpeakerStore } from '../speaker/store.mjs';
 export { wavFromPcm } from './wav.mjs';
 
 const stageSignal = (signal, ms) => (signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
@@ -244,12 +247,19 @@ export function makeAdapters(config) {
     ? new SenseVoiceStt(config.stt, wavFromPcm)
     : null;
   const llm = createLlmProvider(config.llm, withDeadline);
+  const speaker = createSpeakerProvider(config.speaker);
   return {
     transcribe: senseVoice
       ? (pcm, signal, onFirstByte) => senseVoice.transcribe(pcm, signal, onFirstByte)
       : (pcm, signal, onFirstByte) => transcribe(config.stt, pcm, signal, onFirstByte),
     warmupStt: senseVoice ? (signal) => senseVoice.warmup(signal) : undefined,
-    close: () => senseVoice?.close(),
+    identifySpeaker: speaker.identify,
+    extractSpeakerEmbedding: speaker.extractEmbedding,
+    speakerStore: speaker.store,
+    warmupSpeaker: speaker.warmup,
+    close: async () => {
+      await Promise.all([senseVoice?.close(), speaker.close()]);
+    },
     generate: llm.generate,
     commitTurn: llm.commitTurn,
     synthesize: (text, signal, observe) => synthesize(config.tts, text, signal, observe),

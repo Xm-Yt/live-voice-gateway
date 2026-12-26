@@ -1,12 +1,78 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VAD_SETTINGS } from './audio/vad.mjs';
+import { hasLlmProvider } from './providers/llm.mjs';
 import { parseTtsTemplate } from './providers/tts-request.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const DEFAULT_PROMPT =
   'You are in a real-time voice call. Respond naturally and concisely in spoken language (1 to 3 sentences). Avoid Markdown, code blocks, or emojis.';
+
+const VALID_HOST_ENTRY_RE = /^(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::\d{1,5})?$/i;
+
+export function isLoopbackHost(host) {
+  const clean = String(host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!clean) return true;
+  if (clean === 'localhost' || clean === '::1' || clean === '::ffff:127.0.0.1') return true;
+  return /^127(?:\.\d{1,3}){3}$/.test(clean);
+}
+
+function parseAllowedHosts(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return [];
+  const list = [];
+  for (const part of text.split(',')) {
+    const entry = part.trim().toLowerCase();
+    if (!entry) continue;
+    if (!VALID_HOST_ENTRY_RE.test(entry)) {
+      throw new ConfigError(`Invalid host entry in VOICE_ALLOWED_HOSTS: ${entry}`);
+    }
+    const portMatch = entry.match(/:(\d+)$/);
+    if (portMatch) {
+      const p = Number(portMatch[1]);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) {
+        throw new ConfigError(`Invalid port in VOICE_ALLOWED_HOSTS: ${entry}`);
+      }
+    }
+    if (!list.includes(entry)) list.push(entry);
+  }
+  return list;
+}
+
+function parsePublicOrigin(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return '';
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new ConfigError('VOICE_PUBLIC_ORIGIN must be a valid http:// or https:// origin');
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password || url.hash) {
+    throw new ConfigError('VOICE_PUBLIC_ORIGIN must be a valid http:// or https:// origin without credentials');
+  }
+  if ((url.pathname && url.pathname !== '/') || url.search) {
+    throw new ConfigError('VOICE_PUBLIC_ORIGIN must be an origin without path or query string');
+  }
+  return url.origin;
+}
+
+function parseAllowedOrigins(raw) {
+  return String(raw ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((item) => {
+      if (!item) return false;
+      try {
+        const u = new URL(item);
+        return u.protocol === 'http:' || u.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    })
+    .map((item) => new URL(item).origin);
+}
 
 export class ConfigError extends Error {}
 
@@ -132,16 +198,53 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
   const prefix = name.toUpperCase();
 
   if (name === 'llm') {
-    const provider = forceMock ? 'mock' : choice(env, 'LLM_PROVIDER', ['openai', 'webhook', 'mock']);
-    const mode = forceMock ? 'mock' : choice(env, 'LLM_MODE', ['mock', 'openai']);
-    const hook = readHookConfig(env, provider === 'webhook' && mode !== 'mock');
+    const rawProvider = env.LLM_PROVIDER?.trim() || '';
+    const rawMode = env.LLM_MODE?.trim() || '';
+    const pluginRaw = env.VOICE_LLM_PLUGIN?.trim() || '';
+    let pluginPath = '';
+    if (pluginRaw) {
+      const resolvedPlugin = resolve(ROOT, pluginRaw);
+      const ext = extname(resolvedPlugin).toLowerCase();
+      if (!['.mjs', '.js'].includes(ext) || !existsSync(resolvedPlugin) || !statSync(resolvedPlugin).isFile()) {
+        throw new ConfigError('VOICE_LLM_PLUGIN must point to an existing .mjs or .js file');
+      }
+      pluginPath = resolvedPlugin;
+    }
 
-    if (forceMock || mode === 'mock' || provider === 'mock') {
+    const mode = forceMock ? 'mock' : (rawMode ? choice(env, 'LLM_MODE', ['mock', 'openai']) : 'mock');
+    const builtinProviders = ['openai', 'webhook', 'mock', 'generic'];
+    let provider;
+    if (forceMock) {
+      provider = 'mock';
+    } else if (!rawProvider || rawProvider === 'generic') {
+      provider = mode;
+    } else if (builtinProviders.includes(rawProvider) || hasLlmProvider(rawProvider) || pluginPath) {
+      provider = rawProvider;
+    } else {
+      throw new ConfigError(`LLM_PROVIDER must be one of: ${builtinProviders.join(', ')} (or a registered custom provider)`);
+    }
+    const hook = readHookConfig(env, provider === 'webhook');
+
+    if (forceMock || provider === 'mock') {
       return { mode: 'mock', provider: 'mock', hook };
     }
 
     const timeoutMs = number(env, 'LLM_TIMEOUT_MS', spec.timeout, 100, 180000);
     const maxTokens = number(env, 'LLM_MAX_TOKENS', 256, 16, 1024);
+
+    if (provider !== 'openai' && provider !== 'webhook') {
+      return {
+        mode: 'custom',
+        provider,
+        ...(pluginPath ? { plugin: pluginPath } : {}),
+        timeoutMs,
+        maxTokens,
+        model: env.LLM_MODEL?.trim() || undefined,
+        url: env.LLM_BASE_URL?.trim() ? optionalEndpoint(env.LLM_BASE_URL, ['http:', 'https:']) : null,
+        key: env.LLM_API_KEY?.trim() || '',
+        hook,
+      };
+    }
 
     if (provider === 'webhook') {
       return {
@@ -160,7 +263,7 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
 
     const url = endpoint(env, 'LLM_BASE_URL', 'https://api.openai.com/v1', ['http:', 'https:'], '/chat/completions');
     const deepSeek = url.hostname === 'api.deepseek.com';
-    const apiKey = env.LLM_API_KEY?.trim() || (deepSeek ? env.DEEPSEEK_API_KEY?.trim() : '');
+    const apiKey = env.LLM_API_KEY?.trim() || (deepSeek ? env.DEEPSEEK_API_KEY?.trim() : env.OPENAI_API_KEY?.trim()) || '';
     if ((deepSeek || url.hostname === 'api.openai.com') && !apiKey) {
       throw new ConfigError('Missing LLM_API_KEY');
     }
@@ -188,6 +291,7 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
         modelDir: env.STT_MODEL_DIR?.trim() || '',
         readyTimeoutMs: number(env, 'STT_READY_TIMEOUT_MS', 15000, 100, 180000),
         timeoutMs: number(env, 'STT_TIMEOUT_MS', spec.timeout, 100, 180000),
+        maxQueue: number(env, 'SENSEVOICE_MAX_QUEUE', 4, 1, 64),
       };
     }
     if (sttProvider === 'openai') {
@@ -224,6 +328,7 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
         seed: Number.isFinite(seed) ? Math.trunc(seed) : 13,
         cfgScale: Number.isFinite(cfgScale) ? cfgScale : undefined,
         timeoutMs: number(env, 'BREEZE_TIMEOUT_MS', 480000, 0, 2147483647) || 480000,
+        totalTimeoutMs: number(env, 'BREEZE_TOTAL_TIMEOUT_MS', 60000, 100, 2147483647),
         prefetch: number(env, 'TTS_PREFETCH', 2, 1, 4),
         firstMinLetters,
       };
@@ -301,6 +406,78 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
   };
 }
 
+function floatNumber(env, name, fallback, min, max) {
+  const raw = env[name]?.trim();
+  const value = raw ? Number(raw) : fallback;
+  if (!Number.isFinite(value) || value < min || value > max) {
+    throw new ConfigError(`${name} must be a number between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function readSpeakerConfig(env, forceMock = false) {
+  const rawMode = env.SPEAKER_MODE?.trim() || 'off';
+  let mode;
+  if (forceMock) {
+    mode = rawMode === 'off' ? 'off' : 'mock';
+  } else {
+    mode = choice({ ...env, SPEAKER_MODE: rawMode }, 'SPEAKER_MODE', ['off', 'mock', 'stdio', 'webhook']);
+  }
+  const policy = choice(env, 'SPEAKER_POLICY', ['label', 'owner-only']);
+  const minDurationMs = number(env, 'SPEAKER_MIN_DURATION_MS', 1200, 200, 30000);
+  const threshold = floatNumber(env, 'SPEAKER_THRESHOLD', 0.65, 0.01, 1);
+  const shortFallback = choice(env, 'SPEAKER_SHORT_FALLBACK', ['allow', 'reject']);
+  const storeRaw = env.SPEAKER_STORE_PATH?.trim() || './data/speakers.json';
+  const storePath = resolve(ROOT, storeRaw);
+  const apiToken = env.SPEAKER_API_TOKEN?.trim() || '';
+
+  const base = {
+    mode,
+    policy,
+    minDurationMs,
+    threshold,
+    shortFallback,
+    storePath,
+    apiToken,
+  };
+
+  if (mode === 'off' || mode === 'mock') {
+    return base;
+  }
+
+  if (mode === 'stdio') {
+    const pythonEnv = env.SPEAKER_PYTHON?.trim() ? 'SPEAKER_PYTHON' : 'STT_PYTHON';
+    const python = executablePath(env, pythonEnv);
+    const scriptRaw = env.SPEAKER_SCRIPT?.trim() || resolve(ROOT, 'scripts', 'speaker-worker.py');
+    const scriptResolved = resolve(ROOT, scriptRaw);
+    try {
+      if (!statSync(scriptResolved).isFile()) throw new Error();
+    } catch {
+      throw new ConfigError('SPEAKER_SCRIPT must point to an existing file');
+    }
+    const backend = choice(env, 'SPEAKER_BACKEND', ['sherpa-onnx', 'wespeaker']);
+    const device = env.SPEAKER_DEVICE?.trim() || (backend === 'wespeaker' ? 'cuda' : 'cpu');
+    return {
+      ...base,
+      python,
+      script: scriptResolved,
+      backend,
+      model: env.SPEAKER_MODEL?.trim() || '',
+      device,
+      readyTimeoutMs: number(env, 'SPEAKER_READY_TIMEOUT_MS', 30000, 100, 180000),
+      timeoutMs: number(env, 'SPEAKER_TIMEOUT_MS', 15000, 100, 180000),
+      maxQueue: number(env, 'SPEAKER_MAX_QUEUE', 4, 1, 64),
+    };
+  }
+
+  return {
+    ...base,
+    webhookUrl: endpoint(env, 'SPEAKER_WEBHOOK_URL', '', ['http:', 'https:']),
+    webhookToken: env.SPEAKER_WEBHOOK_TOKEN?.trim() || '',
+    timeoutMs: number(env, 'SPEAKER_TIMEOUT_MS', 15000, 100, 180000),
+  };
+}
+
 export function readConfig(env = process.env, forceMock = false) {
   const vad = {};
   for (const [key, envName] of Object.entries({
@@ -313,9 +490,28 @@ export function readConfig(env = process.env, forceMock = false) {
     vad[key] = number(env, envName, fallback, min, max);
   }
 
+  const host = env.HOST?.trim() || '127.0.0.1';
+  const wsSecret = env.VOICE_WS_SECRET?.trim() || '';
+  const allowInsecureRemote = /^(1|true)$/i.test(env.VOICE_ALLOW_INSECURE_REMOTE?.trim() || '');
+  if (!isLoopbackHost(host) && !wsSecret && !allowInsecureRemote) {
+    throw new ConfigError(
+      'Refusing to bind non-loopback HOST without VOICE_WS_SECRET (set VOICE_WS_SECRET or VOICE_ALLOW_INSECURE_REMOTE=1)',
+    );
+  }
+  const allowedHosts = parseAllowedHosts(env.VOICE_ALLOWED_HOSTS);
+  const publicOrigin = parsePublicOrigin(env.VOICE_PUBLIC_ORIGIN);
+  const allowedOrigins = parseAllowedOrigins(env.VOICE_ALLOWED_ORIGINS);
+  const maxSessions = number(env, 'VOICE_MAX_SESSIONS', 8, 1, 10000);
+
   return {
     port: number(env, 'PORT', 18765, 0, 65535),
-    host: env.HOST?.trim() || '127.0.0.1',
+    host,
+    wsSecret,
+    allowInsecureRemote,
+    allowedHosts,
+    publicOrigin,
+    allowedOrigins,
+    maxSessions,
     systemPrompt: systemPrompt(env),
     features: Object.entries({
       recover: 'RECOVERABLE_BARGE_IN', endpoint: 'ADAPTIVE_ENDPOINTING',
@@ -327,5 +523,6 @@ export function readConfig(env = process.env, forceMock = false) {
     stt: readProviderConfig('stt', env, forceMock),
     llm: readProviderConfig('llm', env, forceMock),
     tts: readProviderConfig('tts', env, forceMock),
+    speaker: readSpeakerConfig(env, forceMock),
   };
 }
