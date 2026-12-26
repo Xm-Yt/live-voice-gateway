@@ -26,6 +26,16 @@ function waitFor(promise, signal) {
   });
 }
 
+// AbortSignal.timeout() uses an unref'd timer, so a pending transcription would not
+// keep the event loop alive by itself. Use a referenced timer and clear it in finally.
+function createTimeoutSignal(ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+  }, ms);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
 function pythonEnvironment(modelDir) {
   const allowed = /^(?:path|systemroot|windir|systemdrive|pathext|temp|tmp|lang|lc_all|ld_library_path)$/iu;
   return {
@@ -199,7 +209,8 @@ export class SenseVoiceStt {
     }
     this.#queued += 1;
 
-    const timeoutSignal = AbortSignal.timeout(this.config.timeoutMs);
+    const timeout = createTimeoutSignal(this.config.timeoutMs);
+    const timeoutSignal = timeout.signal;
     const limited = signal
       ? AbortSignal.any([signal, this.#closing.signal, timeoutSignal])
       : AbortSignal.any([this.#closing.signal, timeoutSignal]);
@@ -227,6 +238,7 @@ export class SenseVoiceStt {
       }
       throw error;
     } finally {
+      timeout.clear();
       this.#queued -= 1;
       ticket.resolve();
     }
