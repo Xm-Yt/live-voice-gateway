@@ -293,7 +293,7 @@ test('question acknowledgement is a reply; full interruption releases worklet ev
 
 test('all experiments disabled by default, explicit env opt-in only',()=>{
   assert.deepEqual(readConfig({},true).features,[]);
-  assert.equal(readConfig({},true).vad.silenceMs,360);
+  assert.equal(readConfig({},true).vad.silenceMs,440);
   const flags=['RECOVERABLE_BARGE_IN','ADAPTIVE_ENDPOINTING','EARLY_STT','ADAPTIVE_BUFFER','ADAPTIVE_NOISE_GATE','BACKCHANNEL','SHORT_FIRST_SEGMENT'];
   assert.equal(readConfig(Object.fromEntries(flags.map(k=>['VOICE_'+k,'true'])),true).features.length,7);
 });
@@ -351,4 +351,54 @@ test('a probe that resolves after continuation cannot replace final STT',async()
   x.audio(22,false);await wait(10);
   assert.deepEqual(x.events.filter(e=>e.type==='transcript').map(e=>e.text),['final']);
   x.socket.emit('close');
+});
+
+test('review fix: worklet resume ignores a stale turn and only resumes the matching turn',()=>{
+  const {p,send}=worklet(['recover']);
+  send({type:'play',turn:1,utteranceSeq:1});
+  const b=new ArrayBuffer(6404); new Int16Array(b,4).fill(3000);
+  send({type:'audio',turn:1,buffer:b});
+  for(let i=0;i<5;i++) p.play(new Float32Array(960));
+  send({type:'pause',turn:1,candidateId:7});
+  assert.equal(p.paused,7);
+  send({type:'resume',turn:2,candidateId:7});
+  assert.equal(p.paused,7,'resume for a different turn must not unpause');
+  send({type:'resume',turn:1,candidateId:7});
+  assert.equal(p.paused,0);
+});
+
+for (const rate of [48000,44100]) {
+  test(`review fix: backchannel cue is cleared once playback finishes (${rate} Hz)`,()=>{
+    let Processor; const events=[];
+    const context={currentFrame:0, sampleRate: rate, AudioWorkletProcessor:class {port={postMessage:e=>events.push(e)};},
+      registerProcessor:(_,p)=>{Processor=p;}};
+    vm.runInNewContext(readFileSync(new URL('../web-client/voice-call-worklet.js',import.meta.url),'utf8'),context);
+    const p=new Processor();
+    const send=data=>p.port.onmessage({data});
+    send({type:'configure',vad:{startDb:-42,silenceMs:440,bargeMs:250}});
+    send({type:'features',features:['backchannel']});
+    const buf=new ArrayBuffer(4804);
+    new Int16Array(buf,4).fill(3200);
+    send({type:'cue',buffer:buf});
+    const input=new Float32Array(960).fill(.25);
+    for(let n=0;n<255;n++) p.process([[input]],[[new Float32Array(960)]]);
+    let heard=false;
+    for(let n=0;n<10;n++){ const out=new Float32Array(960); p.process([[new Float32Array(960)]],[[out]]); heard ||= out.some(Boolean); }
+    assert.ok(heard,'cue should have played');
+    assert.equal(p.cue,null,'cue must be released after it finishes playing');
+
+    // With the cue released, a new reply turn plays normally instead of being muted by the cue branch.
+    send({type:'play',turn:1,utteranceSeq:1});
+    const b=new ArrayBuffer(6404); new Int16Array(b,4).fill(6000);
+    send({type:'audio',turn:1,buffer:b});
+    send({type:'end',turn:1});
+    let played=false;
+    for(let n=0;n<10;n++){ const out=new Float32Array(960); p.process([[new Float32Array(960)]],[[out]]); played ||= out.some(Boolean); }
+    assert.ok(played,'reply audio should play after the cue finished');
+  });
+}
+
+test('review fix: VAD_SILENCE_MS defaults to 440, matching vad.mjs and .env.example',()=>{
+  assert.equal(readConfig({},false).vad.silenceMs,440);
+  assert.equal(readConfig({VAD_SILENCE_MS:'300'},false).vad.silenceMs,300);
 });

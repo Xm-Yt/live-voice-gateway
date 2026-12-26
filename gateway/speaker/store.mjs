@@ -113,11 +113,12 @@ export class SpeakerStore {
   #load() {
     this.#speakers.clear();
     if (!existsSync(this.#filePath)) return;
+    const text = readFileSync(this.#filePath, 'utf8');
     let parsed;
     try {
-      parsed = JSON.parse(readFileSync(this.#filePath, 'utf8'));
-    } catch {
-      return;
+      parsed = JSON.parse(text);
+    } catch (error) {
+      throw new Error(`Speaker store ${this.#filePath} is not valid JSON (${error.message}); fix or remove the file manually`, { cause: error });
     }
     const items = Array.isArray(parsed?.speakers) ? parsed.speakers : [];
     for (const item of items) {

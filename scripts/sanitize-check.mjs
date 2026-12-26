@@ -3,7 +3,7 @@ import { extname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
-const SCAN_EXTS = new Set(['.mjs', '.js', '.json', '.md', '.yml', '.yaml', '.html', '.example']);
+const SCAN_EXTS = new Set(['.mjs', '.js', '.json', '.md', '.yml', '.yaml', '.html', '.example', '.py']);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'assets']);
 const SKIP_FILES = new Set(['package-lock.json']);
 

@@ -33,6 +33,16 @@ function waitFor(promise, signal) {
   });
 }
 
+// AbortSignal.timeout() uses an unref'd timer, so a pending request would not
+// keep the event loop alive by itself. Use a referenced timer and clear it in finally.
+function createTimeoutSignal(ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+  }, ms);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
 function forceStop(child) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   if (process.platform !== 'win32') {
@@ -249,7 +259,8 @@ export class StdioSpeakerExtractor {
     if (this.#queued >= maxQueue) throw new ProviderError('busy');
     this.#queued += 1;
 
-    const timeoutSignal = AbortSignal.timeout(this.config.timeoutMs || 15_000);
+    const timeout = createTimeoutSignal(this.config.timeoutMs || 15_000);
+    const timeoutSignal = timeout.signal;
     const limited = signal
       ? AbortSignal.any([signal, this.#closing.signal, timeoutSignal])
       : AbortSignal.any([this.#closing.signal, timeoutSignal]);
@@ -267,6 +278,7 @@ export class StdioSpeakerExtractor {
       }
       throw error;
     } finally {
+      timeout.clear();
       this.#queued -= 1;
       ticket.resolve();
     }
@@ -317,7 +329,8 @@ export class StdioSpeakerExtractor {
 }
 
 async function webhookSpeakerRequest(config, pcm, signal, fetchImpl = globalThis.fetch) {
-  const timeoutSignal = AbortSignal.timeout(config.timeoutMs || 15_000);
+  const timeout = createTimeoutSignal(config.timeoutMs || 15_000);
+  const timeoutSignal = timeout.signal;
   const limited = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const form = new FormData();
   form.set('file', new Blob([wavFromPcm(pcm)], { type: 'audio/wav' }), 'utterance.wav');
@@ -348,6 +361,8 @@ async function webhookSpeakerRequest(config, pcm, signal, fetchImpl = globalThis
     if (signal?.aborted) throw signal.reason;
     if (error instanceof ProviderError) throw error;
     throw new ProviderError(error instanceof SyntaxError ? 'protocol' : 'network');
+  } finally {
+    timeout.clear();
   }
 }
 

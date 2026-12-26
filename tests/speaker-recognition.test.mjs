@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,11 +10,12 @@ import { setTimeout as wait } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { readConfig } from '../gateway/config.mjs';
 import { ConversationHistory } from '../gateway/history.mjs';
-import { createSpeakerProvider, extractMockEmbedding } from '../gateway/providers/speaker.mjs';
+import { createSpeakerProvider, extractMockEmbedding, StdioSpeakerExtractor } from '../gateway/providers/speaker.mjs';
 import { wavFromPcm } from '../gateway/providers/wav.mjs';
 import { startServer } from '../gateway/server.mjs';
 import { attachSession } from '../gateway/session.mjs';
 import { cosineSimilarity, l2Normalize, SpeakerStore } from '../gateway/speaker/store.mjs';
+import { ProviderError } from '../gateway/provider-error.mjs';
 
 function makeWavWithFormat({ sampleRate = 16000, channels = 1, bits = 16, frames = 1600 } = {}) {
   const blockAlign = (channels * bits) / 8;
@@ -508,4 +509,74 @@ test('Phase 5.6: authenticated /speakers list, enroll (embedding + audioBase64),
     headers: { Authorization: `Bearer ${token}` },
   });
   assert.equal(delMissing.status, 404);
+});
+
+test('review fix: corrupted speakers.json fails loudly and is never overwritten by a later enroll/delete', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lvg-spk-corrupt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const storePath = join(dir, 'speakers.json');
+  const corrupt = '{ "version": 1, "speakers": [ { "id": "owner"';
+  writeFileSync(storePath, corrupt, 'utf8');
+
+  assert.throws(
+    () => new SpeakerStore(storePath),
+    (err) => err instanceof Error && err.message.includes(storePath) && /not valid JSON/.test(err.message),
+  );
+  assert.equal(readFileSync(storePath, 'utf8'), corrupt);
+  assert.deepEqual(readdirSync(dir), ['speakers.json']);
+
+  // A missing file is still treated as an empty store.
+  const fresh = new SpeakerStore(join(dir, 'missing.json'));
+  assert.deepEqual(fresh.list(), []);
+});
+
+test('review fix: stdio speaker worker timeout fires and rejects with timeout (referenced timer)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lvg-spk-timeout-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let spawnCount = 0;
+  const extractor = new StdioSpeakerExtractor(
+    { python: 'python', script: 'speaker-worker.py', backend: 'sherpa-onnx', readyTimeoutMs: 500, timeoutMs: 80, maxQueue: 2 },
+    {
+      tempRoot: dir,
+      launch() {
+        spawnCount += 1;
+        const child = new EventEmitter();
+        child.pid = 88000 + spawnCount;
+        child.exitCode = null;
+        child.signalCode = null;
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => {
+          if (child.exitCode !== null) return;
+          child.exitCode = 1;
+          queueMicrotask(() => child.emit('close', 1, 'SIGKILL'));
+        };
+        queueMicrotask(() => child.stdout.write(JSON.stringify({ event: 'ready', backend: 'sherpa-onnx', dim: 8 }) + '\n'));
+        child.stdin.on('data', (chunk) => {
+          for (const line of chunk.toString('utf8').split('\n')) {
+            if (!line.trim()) continue;
+            const msg = JSON.parse(line);
+            if (msg.exit) {
+              child.exitCode = 0;
+              child.emit('close', 0, null);
+            }
+            // Otherwise never respond -> forces the extraction timeout.
+          }
+        });
+        return child;
+      },
+    },
+  );
+  t.after(() => extractor.close());
+
+  const started = Date.now();
+  await assert.rejects(
+    () => extractor.extractEmbedding(makeTonePcm(300, 1400), new AbortController().signal),
+    (err) => err instanceof ProviderError && err.kind === 'timeout',
+  );
+  assert.ok(Date.now() - started < 5000);
+  await wait(60);
+  assert.ok(spawnCount >= 2, 'worker should respawn after a timeout');
+  assert.deepEqual(readdirSync(dir), []);
 });

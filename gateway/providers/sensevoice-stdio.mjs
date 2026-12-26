@@ -37,7 +37,7 @@ function createTimeoutSignal(ms) {
 }
 
 function pythonEnvironment(modelDir) {
-  const allowed = /^(?:path|systemroot|windir|systemdrive|pathext|temp|tmp|lang|lc_all|ld_library_path)$/iu;
+  const allowed = /^(?:path|systemroot|windir|systemdrive|pathext|temp|tmp|lang|lc_all|ld_library_path|cuda_visible_devices)$/iu;
   return {
     ...Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name))),
     PYTHONIOENCODING: 'utf-8',

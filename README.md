@@ -99,8 +99,8 @@ OPENAI_API_KEY=your-api-key
 
 | 模块 | 模式 / Provider | 说明与关键配置 |
 |---|---|---|
-| **LLM** (`LLM_PROVIDER`) | `openai`（默认） | 标准 OpenAI 兼容 `/chat/completions` SSE 流式接口（`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`）；可选 `VOICE_HOOK_COMMIT_URL` 接收轮后记忆回调 |
-| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` | 委托给外部 `POST /voice/turn` 与 `POST /voice/commit`（见 [docs/voice-memory-hook.md](docs/voice-memory-hook.md)），或使用 `registerLlmProvider()` 注册自定义适配器 |
+| **LLM** (`LLM_PROVIDER`) | `openai` | 标准 OpenAI 兼容 `/chat/completions` SSE 流式接口（`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`）；可选 `VOICE_HOOK_COMMIT_URL` 接收轮后记忆回调 |
+| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock`（默认 `mock`） | `LLM_PROVIDER` 未设置或为 `generic` 时跟随 `LLM_MODE`（默认 `mock`）；委托给外部 `POST /voice/turn` 与 `POST /voice/commit`（见 [docs/voice-memory-hook.md](docs/voice-memory-hook.md)），或使用 `registerLlmProvider()` 注册自定义适配器 |
 | **STT** (`STT_PROVIDER`) | `openai` | 直接调用 OpenAI 兼容 `/audio/transcriptions`（支持 `STT_API_KEY` 回退 `OPENAI_API_KEY` / `LLM_API_KEY`，默认 `whisper-1`） |
 | **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | 向 `<STT_BASE_URL>/audio/transcriptions` 发送 WAV multipart 请求（兼容 Faster-Whisper 等） |
 | **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | 通过标准输入/输出 JSON 行启动本地 Python ASR 进程（`STT_PYTHON`、`STT_SCRIPT`） |
@@ -123,6 +123,7 @@ live-voice-gateway/
 │   ├── server.mjs              # HTTP 静态服务 + WebSocket (/voice) + /health
 │   ├── config.mjs              # 环境变量加载与校验
 │   ├── session.mjs             # 全双工会话状态机与 Barge-in 打断
+│   ├── turn-policy.mjs         # 轮次判定策略（短回应 / 可恢复打断）
 │   ├── manager.mjs             # 可选按需子进程管理与 WS Ticket 鉴权
 │   ├── history.mjs             # 滑动窗口短期对话历史
 │   ├── provider-error.mjs      # 结构化错误分类与用户提示
@@ -131,15 +132,22 @@ live-voice-gateway/
 │   │   ├── normalizer.mjs      # 流式 WAV/PCM16LE 归一化与重采样
 │   │   ├── segmenter.mjs       # 剥离 Markdown 的流式分句器
 │   │   └── vad.mjs             # 基于能量的 VAD（含 pre-roll 与打断）
+│   ├── speaker/
+│   │   └── store.mjs           # 声纹库（L2 归一化 centroid，原子写入）
 │   └── providers/
 │       ├── index.mjs           # 适配器注册表与 STT/TTS 编排
 │       ├── llm.mjs             # 可插拔 LLM（OpenAI / Webhook / Mock / Custom）
 │       ├── breeze.mjs          # Breeze 音色克隆 HTTP 适配器
+│       ├── openai-stt.mjs      # OpenAI 兼容 STT 适配器
+│       ├── openai-tts.mjs      # OpenAI 兼容 TTS 适配器
 │       ├── sensevoice-stdio.mjs# 本地 Python stdio ASR 适配器
+│       ├── speaker.mjs         # 可插拔声纹识别（mock / stdio / webhook）
+│       ├── wav.mjs             # WAV 封装工具
 │       ├── tts-pipeline.mjs    # 有界预取、保序输出的 TTS 队列
 │       └── tts-request.mjs     # JSON 请求体模板映射
 ├── web-client/
 │   ├── index.html              # 开箱即用的极简浏览器测试界面
+│   ├── app.js                  # 页面交互与通话控制
 │   ├── voice-call.js           # WebSocket 与 WebAudio 状态机
 │   └── voice-call-worklet.js   # 自包含 48k↔16k/24k AudioWorkletProcessor
 ├── docs/
@@ -147,11 +155,17 @@ live-voice-gateway/
 │   └── voice-memory-hook.md    # /voice/turn 与 /voice/commit Webhook 协议规范
 ├── scripts/
 │   ├── check-syntax.mjs        # 跨平台全仓 JS/MJS 语法检查
-│   └── sanitize-check.mjs      # 密钥、本地路径与内网地址脱敏扫描
+│   ├── sanitize-check.mjs      # 密钥、本地路径与内网地址脱敏扫描
+│   ├── speaker-worker.py       # 本地声纹 Python worker（sherpa-onnx CAM++ / wespeaker）
+│   └── voice-benchmark.mjs     # 离线基准测试（npm run bench）
 ├── tests/
 │   ├── audio-pipeline.test.mjs # DSP / 音频归一化 / 分句器 / VAD 离线单测
 │   ├── gateway-core.test.mjs   # 配置校验 / 会话历史 / Ticket 鉴权 / Session 单测
-│   └── mock-e2e.test.mjs       # --mock 模式 HTTP + WebSocket 端到端冒烟测试
+│   ├── mock-e2e.test.mjs       # --mock 模式 HTTP + WebSocket 端到端冒烟测试
+│   ├── openai-providers.test.mjs # OpenAI 兼容 STT/TTS 适配器单测
+│   ├── regressions.test.mjs    # 回归测试
+│   ├── speaker-recognition.test.mjs # 声纹识别与 /speakers 接口单测
+│   └── voice-v3.test.mjs       # v0.3 实验特性与 AudioWorklet 单测
 ├── .env.example
 ├── .gitignore
 ├── CHANGELOG.md
@@ -173,6 +187,7 @@ A low-latency, full-duplex real-time voice call gateway built with Node.js, WebS
 
 - **Browser Client (`web-client/`)**: Captures 48 kHz mic input via `AudioWorklet`, downsamples to 16 kHz PCM16LE (20 ms frames), runs local VAD for instant playback cutoff on barge-in, and upsamples 24 kHz TTS audio to 48 kHz with click suppression.
 - **Node.js Gateway (`gateway/`)**: Full-duplex session state machine (`session.mjs`), server-side energy VAD with pre-roll (`vad.mjs`), Markdown-stripping streaming sentence segmenter (`segmenter.mjs`), bounded-prefetch ordered TTS queue (`tts-pipeline.mjs`), and sliding-window history (`history.mjs`).
+- **Speaker Recognition (`Speaker`)**: Optional pluggable speaker identification (`SPEAKER_MODE=off|mock|stdio|webhook`) running in parallel with STT, backed by `sherpa-onnx` CAM++ or `wespeaker` (CUDA) workers; stores only L2-normalized centroids and exposes an authenticated `/speakers` API.
 
 ### Quick Start (`--mock` Offline Mode)
 
@@ -209,20 +224,22 @@ Configure `.env` and start with `npm start`:
 
 | Stage | Mode / Provider | Key Settings & Notes |
 |---|---|---|
-| **LLM** (`LLM_PROVIDER`) | `openai` (default) | OpenAI-compatible `/chat/completions` SSE (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`); optional `VOICE_HOOK_COMMIT_URL` for post-turn memory commit |
-| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` | Delegates to external `POST /voice/turn` & `POST /voice/commit` (see [docs/voice-memory-hook.md](docs/voice-memory-hook.md)) or `registerLlmProvider()` |
+| **LLM** (`LLM_PROVIDER`) | `openai` | OpenAI-compatible `/chat/completions` SSE (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`); optional `VOICE_HOOK_COMMIT_URL` for post-turn memory commit |
+| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` (default `mock`) | When `LLM_PROVIDER` is unset or `generic`, it follows `LLM_MODE` (default `mock`); delegates to external `POST /voice/turn` & `POST /voice/commit` (see [docs/voice-memory-hook.md](docs/voice-memory-hook.md)) or `registerLlmProvider()` |
 | **STT** (`STT_PROVIDER`) | `openai` | OpenAI-compatible `/audio/transcriptions` (`STT_API_KEY` falls back to `OPENAI_API_KEY` / `LLM_API_KEY`; default `whisper-1`) |
 | **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | Multipart WAV upload to `<STT_BASE_URL>/audio/transcriptions` (Faster-Whisper, etc.) |
 | **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | Spawns local Python ASR worker over JSON lines (`STT_PYTHON`, `STT_SCRIPT`, `STT_MODEL_DIR`) |
 | **TTS** (`TTS_PROVIDER`) | `openai` | OpenAI-compatible `/audio/speech` (WAV output normalized to 24 kHz mono; default `gpt-4o-mini-tts` / `alloy`) |
 | **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | Streams WAV or raw PCM16LE normalized to 24 kHz mono |
 | **TTS** (`TTS_PROVIDER`) | `breeze` | Multipart HTTP streaming adapter for Breeze / voice-clone services (`BREEZE_URL`, `BREEZE_VOICE`) |
+| **Speaker** (`SPEAKER_MODE`) | `off` / `mock` / `stdio` / `webhook` | Pluggable speaker identification (`SPEAKER_POLICY=label\|owner-only`, runs in parallel with STT; supports `sherpa-onnx` CAM++ and `wespeaker` CUDA; stores only L2-normalized centroids; authenticated `/speakers` API) |
 
 ### Verification & Troubleshooting
 
 - **Run offline tests & checks**: `npm run sanitize-check && npm run check:syntax && npm test`
 - **Microphone permission on non-`localhost` origins**: Browsers restrict `AudioWorklet` and `getUserMedia` to secure contexts (`https://` or `http://localhost` / `http://127.0.0.1`). Terminate TLS (`https://` + `wss://`) at a reverse proxy for remote deployments.
-- **Cross-origin WebSocket 403**: Add your frontend origin to `VOICE_ALLOWED_ORIGINS` (comma-separated). When `VOICE_WS_SECRET` is set, pass a signed HMAC ticket via `?ticket=...`.
+- **Cross-origin / reverse proxy**: Configure reverse-proxy hostnames and frontend origins in `.env` via `VOICE_ALLOWED_HOSTS`, `VOICE_PUBLIC_ORIGIN`, and `VOICE_ALLOWED_ORIGINS` (comma-separated). Binding a non-loopback address (e.g. `HOST=0.0.0.0`) requires `VOICE_WS_SECRET` by default (unless `VOICE_ALLOW_INSECURE_REMOTE=1` is set explicitly). When `VOICE_WS_SECRET` is set, clients can pass a signed HMAC ticket via the WebSocket subprotocol `lvgticket.<ticket>` (or `?ticket=...`).
+- **Concurrency & offline benchmark**: `VOICE_MAX_SESSIONS` (default `8`, excess connections get HTTP `503`) caps concurrent sessions; `npm run bench` runs the offline benchmark.
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.
 

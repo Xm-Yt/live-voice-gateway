@@ -185,7 +185,7 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
       } else if (data.type === 'pause' && this.turn === data.turn && !this.paused) {
         this.paused = data.candidateId;
         this.pauseStart = currentFrame;
-      } else if (data.type === 'resume' && this.paused && data.turn === data.turn && data.candidateId === this.paused) {
+      } else if (data.type === 'resume' && this.paused && this.turn === data.turn && data.candidateId === this.paused) {
         this.paused = 0;
         this.pendingFrame = 0;
         this.resumeFrame = currentFrame;
@@ -356,6 +356,7 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
         for (let j = 0; j < output.length && this.cueIndex < this.cue.length * 2; j += 1) {
           output[j] = this.cue[this.cueIndex++ >> 1] / 65536;
         }
+        if (this.cueIndex >= this.cue.length * 2) this.cue = null;
       } else {
         for (let j = 0; j < output.length; j += 1) {
           const idx = Math.floor(this.cuePhase);
@@ -366,6 +367,7 @@ class VoiceDuplexProcessor extends AudioWorkletProcessor {
           output[j] = (cur + (nxt - cur) * frac) / 65536;
           this.cuePhase += this.playStep;
         }
+        if (Math.floor(this.cuePhase) >= this.cue.length) this.cue = null;
       }
       return;
     }

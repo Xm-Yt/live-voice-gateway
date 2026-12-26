@@ -486,8 +486,7 @@ export function readConfig(env = process.env, forceMock = false) {
     bargeMs: 'VAD_BARGE_MS',
   })) {
     const { initial, min, max } = VAD_SETTINGS[key];
-    const fallback = key === 'silenceMs' ? 360 : initial;
-    vad[key] = number(env, envName, fallback, min, max);
+    vad[key] = number(env, envName, initial, min, max);
   }
 
   const host = env.HOST?.trim() || '127.0.0.1';
