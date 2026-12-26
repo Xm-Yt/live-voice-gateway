@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-26
+
+### Fixed
+- Kept the SenseVoice transcription timeout timer referenced so a hung worker still times out and respawns under the Node 22 test runner and runtime.
+
 ## [0.3.0-rc.2] - 2026-12-25
 
 ### Added
