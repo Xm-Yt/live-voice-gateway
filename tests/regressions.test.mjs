@@ -793,13 +793,13 @@ test('Phase 4.3: SenseVoice buffers stderr in bounded ring, kills/respawns on ti
   await Promise.allSettled([p1, p2]);
 });
 
-test('Phase 4.4 & 4.5: Breeze enforces BREEZE_TOTAL_TIMEOUT_MS, removes probeBreezePort, version is 0.3.0 with bench script', async (t) => {
+test('Phase 4.4 & 4.5: Breeze enforces BREEZE_TOTAL_TIMEOUT_MS, removes probeBreezePort, version is 0.3.1 with bench script', async (t) => {
   // probeBreezePort removed
   assert.equal('probeBreezePort' in breezeMod, false);
 
   // Version & bench script
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '0.3.0');
+  assert.equal(pkg.version, '0.3.1');
   assert.equal(pkg.scripts.bench, 'node scripts/voice-benchmark.mjs');
 
   // Breeze total timeout bounds repeated 409 retries

@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.1] - 2026-12-26
+
+### Fixed
+- Fixed worklet `resume` turn check (`this.turn === data.turn`) and cleared backchannel `cue` after playback completes on both 48 kHz and resampled rates.
+- Made `SpeakerStore.#load()` throw on corrupted `speakers.json` instead of silently resetting to empty and risking overwrite on later `enroll`/`delete`.
+- Switched `StdioSpeakerExtractor` and `webhookSpeakerRequest` timeouts to referenced `createTimeoutSignal()` cleared in `finally`, and passed `CUDA_VISIBLE_DEVICES` through in `sensevoice-stdio.mjs`.
+- Aligned `VAD_SILENCE_MS` default to `440` across `gateway/config.mjs`, `gateway/audio/vad.mjs`, and `.env.example`.
+- Added `.py` to `scripts/sanitize-check.mjs` `SCAN_EXTS` and synced `README.md` English docs, directory tree, and `LLM_PROVIDER` default (`mock`).
 ## [0.3.0] - 2026-12-26
 
 ### Fixed
