@@ -14,7 +14,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-ff8fb8?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 ![OpenAI Compatible](https://img.shields.io/badge/OpenAI-STT%20%7C%20LLM%20%7C%20TTS-f472b6?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/License-MIT-fb7185?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.3.1-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
+[![Release](https://img.shields.io/badge/version-v0.3.2-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
 
 **基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关**
 
