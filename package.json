@@ -1,6 +1,6 @@
 {
   "name": "live-voice-gateway",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Low-latency full-duplex real-time voice call gateway with WebAudio AudioWorklet client, pluggable STT/LLM/TTS providers, and memory lifecycle hooks.",
   "license": "MIT",
   "author": "Xm-Yt",

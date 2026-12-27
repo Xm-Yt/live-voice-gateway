@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-27
 
 ### Fixed
 - Deduplicated `VOICE_PLUGIN` / `VOICE_LLM_PLUGIN` loading so `register()` and session hooks run once when both settings point at the same module.
