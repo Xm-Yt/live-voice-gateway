@@ -5,15 +5,15 @@ All notable changes to this project will be documented in this file.
 ## [0.3.2] - 2026-12-26
 
 ### Added
-- Optional Silero neural VAD backend (VAD_PROVIDER=silero-stdio, energy remains default) via gateway/providers/silero-vad-stdio.mjs and scripts/silero-vad-worker.py (Silero v4/v5 ONNX, per-session state, automatic fallback to energy VAD on error/timeout/backpressure, ws remains the sole runtime dependency).
-- Final transcript short-noise filter (TRANSCRIPT_NOISE_FILTER=1 by default) via gateway/audio/transcript-filter.mjs, stripping SenseVoice/Whisper tags and dropping punctuation/emoji/short garbled noise while keeping valid short replies (好, 嗯, ok, 
-o, I), also wired into resumable-barge-in checks.
+- Optional Silero neural VAD backend (`VAD_PROVIDER=silero-stdio`, `energy` remains default) via `gateway/providers/silero-vad-stdio.mjs` and `scripts/silero-vad-worker.py` (Silero v4/v5 ONNX, per-session state, automatic fallback to energy VAD on error/timeout/backpressure, `ws` remains the sole runtime dependency).
+- Final transcript short-noise filter (`TRANSCRIPT_NOISE_FILTER=1` by default) via `gateway/audio/transcript-filter.mjs`, stripping SenseVoice/Whisper tags and dropping punctuation/emoji/short garbled noise while keeping valid short replies (`好`, `嗯`, `ok`, `no`, `I`), also wired into resumable-barge-in checks.
 
 ### Fixed
-- Replaced udioChain with an arrival-ordered inbound queue that drops backlogged neural scoring (>3 pending frames) and unblocks control messages (playback:reject, arge:expire, history:clear, playback:done, ad:configure) by falling back to energy VAD immediately.
-- Prevented overlapping Silero worker spawns while a timed-out process is still exiting (5 s cap + 500 ms default etryDelayMs).
-- Validated 8-byte audio packet headers before Silero scoring, cleaned SenseVoice tags in updateProbe() before endpoint heuristics, made adScorer.release() idempotent on error + close, and moved MAX_BUFFER_SAMPLES trim before the window loop in silero-vad-worker.py.
-- Extracted shared stdio JSON-lines worker utilities into gateway/providers/stdio-worker-utils.mjs across Silero VAD, SenseVoice, and Speaker providers.
+- Replaced `audioChain` with an arrival-ordered inbound queue that drops backlogged neural scoring (>3 pending frames) and unblocks control messages (`playback:reject`, `barge:expire`, `history:clear`, `playback:done`, `vad:configure`) by falling back to energy VAD immediately.
+- Prevented overlapping Silero worker spawns while a timed-out process is still exiting (5 s cap + 500 ms default `retryDelayMs`).
+- Validated 8-byte audio packet headers before Silero scoring, cleaned SenseVoice tags in `updateProbe()` before endpoint heuristics, made `vadScorer.release()` idempotent on error + close, and moved `MAX_BUFFER_SAMPLES` trim before the window loop in `silero-vad-worker.py`.
+- Extracted shared stdio JSON-lines worker utilities into `gateway/providers/stdio-worker-utils.mjs` across Silero VAD, SenseVoice, and Speaker providers.
+
 ## [0.3.1] - 2026-12-26
 
 ### Fixed
