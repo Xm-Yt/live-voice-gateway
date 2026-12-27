@@ -182,6 +182,7 @@ test('v0.4 session hooks: onSessionOpen/onSessionClose lifecycle, rejection, tri
       PORT: '0',
       VOICE_WS_SECRET: 'secret-for-ticket-1',
       VOICE_DEFAULT_CONVERSATION: 'desktop:main',
+      VOICE_RECOVERABLE_BARGE_IN: '1',
     }, true),
     sessionHooks: {
       async onSessionOpen(ctx) {
