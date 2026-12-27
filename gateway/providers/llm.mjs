@@ -1,64 +1,33 @@
-import { existsSync, statSync } from 'node:fs';
-import { extname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  getLlmProvider,
+  hasLlmProvider,
+  listLlmProviders,
+  loadLlmPlugin,
+  registerLlmProvider,
+  unregisterLlmProvider,
+} from '../plugins.mjs';
 import { ProviderError } from '../provider-error.mjs';
 
-const ROOT = fileURLToPath(new URL('../../', import.meta.url));
-const BUILTIN_LLM_PROVIDERS = new Set(['generic', 'openai', 'webhook', 'mock']);
+export {
+  hasLlmProvider,
+  listLlmProviders,
+  loadLlmPlugin,
+  registerLlmProvider,
+  unregisterLlmProvider,
+};
+
 const authHeaders = (key) => (key ? { Authorization: `Bearer ${key}` } : {});
-const customProviders = new Map();
-const loadedPlugins = new Set();
 
-/**
- * Register a custom pluggable LLM provider.
- * @param {string} name
- * @param {(config: object) => { generate: Function, commitTurn?: Function }} factory
- */
-export function registerLlmProvider(name, factory) {
-  const key = String(name ?? '').trim();
-  if (!key || typeof factory !== 'function') {
-    throw new TypeError('registerLlmProvider requires a provider name and factory function');
-  }
-  customProviders.set(key, factory);
-}
-
-export function hasLlmProvider(name) {
-  const key = String(name ?? '').trim();
-  return Boolean(key && customProviders.has(key));
-}
-
-export function unregisterLlmProvider(name) {
-  const key = String(name ?? '').trim();
-  return customProviders.delete(key);
-}
-
-export function listLlmProviders() {
-  return [...customProviders.keys()];
-}
-
-export async function loadLlmPlugin(pluginSpec, expectedProvider = '', baseDir = ROOT) {
-  const raw = String(pluginSpec ?? '').trim();
-  if (!raw) return;
-  const resolved = resolve(baseDir, raw);
-  const ext = extname(resolved).toLowerCase();
-  if (!['.mjs', '.js'].includes(ext) || !existsSync(resolved) || !statSync(resolved).isFile()) {
-    throw new Error(`VOICE_LLM_PLUGIN must point to an existing .mjs or .js file: ${raw}`);
-  }
-  const url = pathToFileURL(resolved).href;
-  const mod = await import(url);
-  if (typeof mod.register === 'function') {
-    await mod.register(registerLlmProvider);
-  } else if (mod.default && typeof mod.default === 'object' && typeof mod.default.name === 'string' && typeof mod.default.create === 'function') {
-    registerLlmProvider(mod.default.name, mod.default.create);
-  } else if (typeof mod.name === 'string' && typeof mod.createProvider === 'function') {
-    registerLlmProvider(mod.name, mod.createProvider);
-  } else if (typeof mod.name === 'string' && typeof mod.default === 'function') {
-    registerLlmProvider(mod.name, mod.default);
-  } else if (typeof mod.default === 'function' && expectedProvider && !BUILTIN_LLM_PROVIDERS.has(expectedProvider)) {
-    registerLlmProvider(expectedProvider, mod.default);
-  }
-  loadedPlugins.add(resolved);
+function buildHookAuthHeaders(token, authHeader = '') {
+  if (!token) return {};
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'x-voice-hook-token': token,
+  };
+  const customHeader = String(authHeader ?? '').trim();
+  if (customHeader) headers[customHeader] = token;
+  return headers;
 }
 
 async function post(url, body, headers, signal) {
@@ -190,7 +159,7 @@ async function* webhookTurnStream(config, messages, signal, options = {}) {
   const headers = {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream',
-    ...(config.token ? { Authorization: `Bearer ${config.token}`, 'x-voice-hook-token': config.token } : {}),
+    ...buildHookAuthHeaders(config.token, config.authHeader || config.hook?.authHeader),
   };
   const response = await post(config.url, JSON.stringify(request), headers, signal);
   const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
@@ -239,7 +208,7 @@ export async function commitVoiceTurnWebhook(hookConfig, payload) {
   });
   const headers = {
     'Content-Type': 'application/json',
-    ...(hookConfig.token ? { Authorization: `Bearer ${hookConfig.token}`, 'x-voice-hook-token': hookConfig.token } : {}),
+    ...buildHookAuthHeaders(hookConfig.token, hookConfig.authHeader),
   };
 
   let lastStatus = 0;
@@ -297,8 +266,9 @@ export function createLlmProvider(config, withDeadline) {
     ? (payload) => commitVoiceTurnWebhook(config.hook, payload)
     : undefined;
 
-  if (customProviders.has(config.provider)) {
-    const custom = customProviders.get(config.provider)(config, { withDeadline, commitVoiceTurnWebhook });
+  const customFactory = getLlmProvider(config.provider);
+  if (customFactory) {
+    const custom = customFactory(config, { withDeadline, commitVoiceTurnWebhook });
     if (!custom || typeof custom.generate !== 'function') {
       throw new Error(`Custom LLM provider "${config.provider}" must return an object with a generate() function`);
     }

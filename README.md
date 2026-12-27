@@ -14,7 +14,7 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.0.0-ff8fb8?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 ![OpenAI Compatible](https://img.shields.io/badge/OpenAI-STT%20%7C%20LLM%20%7C%20TTS-f472b6?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/License-MIT-fb7185?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/version-v0.3.2-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
+[![Release](https://img.shields.io/badge/version-v0.4.0-c084fc?style=flat-square)](https://github.com/Xm-Yt/live-voice-gateway/releases)
 
 **基于 Node.js、WebSocket 与浏览器 `AudioWorklet` 的低延迟全双工实时语音通话网关**
 
@@ -100,13 +100,14 @@ OPENAI_API_KEY=your-api-key
 | 模块 | 模式 / Provider | 说明与关键配置 |
 |---|---|---|
 | **LLM** (`LLM_PROVIDER`) | `openai` | 标准 OpenAI 兼容 `/chat/completions` SSE 流式接口（`LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`）；可选 `VOICE_HOOK_COMMIT_URL` 接收轮后记忆回调 |
-| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock`（默认 `mock`） | `LLM_PROVIDER` 未设置或为 `generic` 时跟随 `LLM_MODE`（默认 `mock`）；委托给外部 `POST /voice/turn` 与 `POST /voice/commit`（见 [docs/voice-memory-hook.md](docs/voice-memory-hook.md)），或使用 `registerLlmProvider()` 注册自定义适配器 |
+| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` / `<custom>`（默认 `mock`） | `LLM_PROVIDER` 未设置或为 `generic` 时跟随 `LLM_MODE`（默认 `mock`）；委托给外部 `POST /voice/turn` 与 `POST /voice/commit`（支持 `VOICE_HOOK_AUTH_HEADER` 自定义鉴权头，见 [docs/voice-memory-hook.md](docs/voice-memory-hook.md)），或通过 `VOICE_PLUGIN` / `registerLlmProvider()` 注册自定义适配器 |
 | **STT** (`STT_PROVIDER`) | `openai` | 直接调用 OpenAI 兼容 `/audio/transcriptions`（支持 `STT_API_KEY` 回退 `OPENAI_API_KEY` / `LLM_API_KEY`，默认 `whisper-1`） |
 | **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | 向 `<STT_BASE_URL>/audio/transcriptions` 发送 WAV multipart 请求（兼容 Faster-Whisper 等） |
-| **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | 通过标准输入/输出 JSON 行启动本地 Python ASR 进程（`STT_PYTHON`、`STT_SCRIPT`） |
+| **STT** (`STT_PROVIDER`) | `sensevoice-stdio` / `<custom>` | 通过标准输入/输出 JSON 行启动本地 Python ASR 进程（`STT_PYTHON`、`STT_SCRIPT`、`STT_MODEL_DIR`、可选 `STT_MODEL_ENV`，请求同时携带 `wav_path` 与 `path`），或通过 `VOICE_PLUGIN` / `registerSttProvider()` 注册自定义适配器 |
 | **TTS** (`TTS_PROVIDER`) | `openai` | 直接调用 OpenAI 兼容 `/audio/speech`（WAV 响应自动归一化为 24 kHz 单声道，默认 `gpt-4o-mini-tts` / `alloy`） |
 | **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | 流式接收 WAV 或原始 PCM16LE 音频并归一化为 24 kHz 单声道 |
-| **TTS** (`TTS_PROVIDER`) | `breeze` | 面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`、`BREEZE_TOTAL_TIMEOUT_MS`） |
+| **TTS** (`TTS_PROVIDER`) | `breeze` / `<custom>` | 面向 Breeze / 音色克隆服务的 multipart HTTP 流式适配器（`BREEZE_URL`、`BREEZE_VOICE`、`BREEZE_TOTAL_TIMEOUT_MS`），或通过 `VOICE_PLUGIN` / `registerTtsProvider()` 注册并声明能力（`utteranceFade`、`interSentencePauseMs`、`firstMinLetters`、`allowTextFallback`） |
+| **插件与会话钩子** (`VOICE_PLUGIN`) | 统一插件与生命周期钩子 | 通过逗号分隔的 `VOICE_PLUGIN`（向后兼容 `VOICE_LLM_PLUGIN`）注册自定义 STT/LLM/TTS 与会话钩子（`onSessionOpen`、`onSessionClose`、`resolveCapabilities`、`formatTurnError`）；支持 `VOICE_DEFAULT_CONVERSATION`、`VOICE_CONVERSATION_PATTERN`、`VOICE_BACKCHANNEL_SOURCE=tone\|tts` 与 `SPEAKER_HISTORY_PREFIX=1\|0` |
 | **Speaker** (`SPEAKER_MODE`) | `off` / `mock` / `stdio` / `webhook` | 可插拔双模式声纹识别（`SPEAKER_POLICY=label\|owner-only`，与 STT 并行，支持 `sherpa-onnx` CAM++ 与 `wespeaker` CUDA，仅存 L2 归一化 centroid，提供需认证的 `/speakers` 接口） |
 | **VAD** (`VAD_PROVIDER`) | `energy`（默认） / `silero-stdio` | 默认纯 JS 能量 VAD；`silero-stdio` 通过 stdio JSON 行调用本地 Silero ONNX worker（`SILERO_VAD_PYTHON`、`SILERO_VAD_SCRIPT`、`SILERO_VAD_MODEL`、`SILERO_VAD_THRESHOLD`、`SILERO_VAD_TIMEOUT_MS`），worker 加载中、出错或超时的帧自动回退到能量判定，起止、静音与打断时长仍由原 VAD 状态机控制 |
 | **转写过滤** (`TRANSCRIPT_NOISE_FILTER`) | `1`（默认） / `0` | 丢弃纯标点/表情、事件标签、短噪声字符和孤立拉丁字母等无意义的终版 STT 结果，保留「好」「嗯」「ok」「no」等真实短回复 |
@@ -128,6 +129,7 @@ live-voice-gateway/
 │   ├── turn-policy.mjs         # 轮次判定策略（短回应 / 可恢复打断）
 │   ├── manager.mjs             # 可选按需子进程管理与 WS Ticket 鉴权
 │   ├── history.mjs             # 滑动窗口短期对话历史
+│   ├── plugins.mjs             # 统一插件注册表（STT / LLM / TTS 与会话生命周期钩子）
 │   ├── provider-error.mjs      # 结构化错误分类与用户提示
 │   ├── audio/
 │   │   ├── dsp.mjs             # 二阶 Butterworth 双二阶滤波器
@@ -146,6 +148,7 @@ live-voice-gateway/
 │       ├── sensevoice-stdio.mjs# 本地 Python stdio ASR 适配器
 │       ├── silero-vad-stdio.mjs# 可选 Silero 神经 VAD stdio 适配器
 │       ├── speaker.mjs         # 可插拔声纹识别（mock / stdio / webhook）
+│       ├── stdio-worker-utils.mjs # stdio JSON-lines worker 公共工具
 │       ├── wav.mjs             # WAV 封装工具
 │       ├── tts-pipeline.mjs    # 有界预取、保序输出的 TTS 队列
 │       └── tts-request.mjs     # JSON 请求体模板映射
@@ -168,8 +171,10 @@ live-voice-gateway/
 │   ├── gateway-core.test.mjs   # 配置校验 / 会话历史 / Ticket 鉴权 / Session 单测
 │   ├── mock-e2e.test.mjs       # --mock 模式 HTTP + WebSocket 端到端冒烟测试
 │   ├── openai-providers.test.mjs # OpenAI 兼容 STT/TTS 适配器单测
+│   ├── plugin-hooks-v4.test.mjs # v0.4 统一插件、TTS 能力与会话钩子单测
 │   ├── regressions.test.mjs    # 回归测试
 │   ├── speaker-recognition.test.mjs # 声纹识别与 /speakers 接口单测
+│   ├── vad-and-noise-filter.test.mjs # Silero 神经 VAD 与转写噪声过滤单测
 │   └── voice-v3.test.mjs       # v0.3 实验特性与 AudioWorklet 单测
 ├── .env.example
 ├── .gitignore
@@ -230,13 +235,14 @@ Configure `.env` and start with `npm start`:
 | Stage | Mode / Provider | Key Settings & Notes |
 |---|---|---|
 | **LLM** (`LLM_PROVIDER`) | `openai` | OpenAI-compatible `/chat/completions` SSE (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`); optional `VOICE_HOOK_COMMIT_URL` for post-turn memory commit |
-| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` (default `mock`) | When `LLM_PROVIDER` is unset or `generic`, it follows `LLM_MODE` (default `mock`); delegates to external `POST /voice/turn` & `POST /voice/commit` (see [docs/voice-memory-hook.md](docs/voice-memory-hook.md)) or `registerLlmProvider()` |
+| **LLM** (`LLM_PROVIDER`) | `webhook` / `mock` / `<custom>` (default `mock`) | When `LLM_PROVIDER` is unset or `generic`, it follows `LLM_MODE` (default `mock`); delegates to external `POST /voice/turn` & `POST /voice/commit` (supports custom `VOICE_HOOK_AUTH_HEADER`, see [docs/voice-memory-hook.md](docs/voice-memory-hook.md)), or register custom adapters via `VOICE_PLUGIN` / `registerLlmProvider()` |
 | **STT** (`STT_PROVIDER`) | `openai` | OpenAI-compatible `/audio/transcriptions` (`STT_API_KEY` falls back to `OPENAI_API_KEY` / `LLM_API_KEY`; default `whisper-1`) |
 | **STT** (`STT_PROVIDER`) | `generic` (`STT_MODE=openai`) | Multipart WAV upload to `<STT_BASE_URL>/audio/transcriptions` (Faster-Whisper, etc.) |
-| **STT** (`STT_PROVIDER`) | `sensevoice-stdio` | Spawns local Python ASR worker over JSON lines (`STT_PYTHON`, `STT_SCRIPT`, `STT_MODEL_DIR`) |
+| **STT** (`STT_PROVIDER`) | `sensevoice-stdio` / `<custom>` | Spawns local Python ASR worker over JSON lines (`STT_PYTHON`, `STT_SCRIPT`, `STT_MODEL_DIR`, optional `STT_MODEL_ENV`; sends both `wav_path` and `path`), or register custom adapters via `VOICE_PLUGIN` / `registerSttProvider()` |
 | **TTS** (`TTS_PROVIDER`) | `openai` | OpenAI-compatible `/audio/speech` (WAV output normalized to 24 kHz mono; default `gpt-4o-mini-tts` / `alloy`) |
 | **TTS** (`TTS_PROVIDER`) | `generic` (`http` / `ws`) | Streams WAV or raw PCM16LE normalized to 24 kHz mono |
-| **TTS** (`TTS_PROVIDER`) | `breeze` | Multipart HTTP streaming adapter for Breeze / voice-clone services (`BREEZE_URL`, `BREEZE_VOICE`) |
+| **TTS** (`TTS_PROVIDER`) | `breeze` / `<custom>` | Multipart HTTP streaming adapter for Breeze / voice-clone services (`BREEZE_URL`, `BREEZE_VOICE`), or register custom TTS adapters via `VOICE_PLUGIN` / `registerTtsProvider()` with declarative capabilities (`utteranceFade`, `interSentencePauseMs`, `firstMinLetters`, `allowTextFallback`) |
+| **Plugins & Session Hooks** (`VOICE_PLUGIN`) | Unified plugins & lifecycle hooks | Comma-separated `VOICE_PLUGIN` (backward-compatible with `VOICE_LLM_PLUGIN`) for custom STT/LLM/TTS and session hooks (`onSessionOpen`, `onSessionClose`, `resolveCapabilities`, `formatTurnError`); plus `VOICE_DEFAULT_CONVERSATION`, `VOICE_CONVERSATION_PATTERN`, `VOICE_BACKCHANNEL_SOURCE=tone\|tts`, and `SPEAKER_HISTORY_PREFIX=1\|0` |
 | **Speaker** (`SPEAKER_MODE`) | `off` / `mock` / `stdio` / `webhook` | Pluggable speaker identification (`SPEAKER_POLICY=label\|owner-only`, runs in parallel with STT; supports `sherpa-onnx` CAM++ and `wespeaker` CUDA; stores only L2-normalized centroids; authenticated `/speakers` API) |
 | **VAD** (`VAD_PROVIDER`) | `energy` (default) / `silero-stdio` | Pure-JS energy VAD by default; `silero-stdio` calls a local Silero ONNX worker over stdio JSON lines (`SILERO_VAD_PYTHON`, `SILERO_VAD_SCRIPT`, `SILERO_VAD_MODEL`, `SILERO_VAD_THRESHOLD`, `SILERO_VAD_TIMEOUT_MS`). Frames where the worker is loading, errors or times out fall back to the energy decision, while onset, silence and barge-in timing stay with the existing VAD state machine |
 | **Transcript filter** (`TRANSCRIPT_NOISE_FILTER`) | `1` (default) / `0` | Drops meaningless final STT results such as punctuation/emoji only, event tags, short noise characters and lone Latin letters, while keeping real short replies like "好", "嗯", "ok" and "no" |

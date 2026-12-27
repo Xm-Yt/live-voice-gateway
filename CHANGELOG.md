@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-27
+
+### Added
+- Unified plugin system (`gateway/plugins.mjs`, `VOICE_PLUGIN` comma-separated list, 100% backward-compatible with `VOICE_LLM_PLUGIN` and `register(registerLlm)` plugins) supporting `registerLlmProvider`, `registerTtsProvider`, `registerSttProvider`, and `registerSessionHooks`.
+- Declarative TTS provider `capabilities` (`utteranceFade`, `interSentencePauseMs`, `firstMinLetters`, `allowTextFallback`) plus optional env overrides (`TTS_UTTERANCE_FADE`, `TTS_INTER_SENTENCE_PAUSE_MS`, `TTS_ALLOW_TEXT_FALLBACK`), replacing hardcoded `provider === 'breeze'` checks in `gateway/session.mjs`.
+- Session lifecycle and extension hooks: `onSessionOpen` (with bounded pre-open message buffering, cleanup callback rollback, and `1011` close before `ready` on failure), `onSessionClose`, `resolveCapabilities` (for host-controlled v3 feature negotiation such as trial features), and `formatTurnError` (custom stage/status error hints).
+- SenseVoice stdio protocol compatibility: requests now include both `wav_path` and `path`, and optional `STT_MODEL_ENV` mirrors `STT_MODEL_DIR` alongside `ASR_MODEL_DIR`.
+- Webhook and conversation extensibility: `VOICE_HOOK_AUTH_HEADER` (custom HTTP auth header on `/voice/turn` and `/voice/commit`), `VOICE_DEFAULT_CONVERSATION` (default `default:main`), optional `VOICE_CONVERSATION_PATTERN` regex validation, `VOICE_BACKCHANNEL_SOURCE=tone|tts` + `VOICE_BACKCHANNEL_CUES`, and `SPEAKER_HISTORY_PREFIX=1|0` to toggle `[Speaker: Name] ` prefixing in `ConversationHistory`.
+
 ## [0.3.2] - 2026-12-26
 
 ### Added
@@ -22,6 +31,7 @@ All notable changes to this project will be documented in this file.
 - Switched `StdioSpeakerExtractor` and `webhookSpeakerRequest` timeouts to referenced `createTimeoutSignal()` cleared in `finally`, and passed `CUDA_VISIBLE_DEVICES` through in `sensevoice-stdio.mjs`.
 - Aligned `VAD_SILENCE_MS` default to `440` across `gateway/config.mjs`, `gateway/audio/vad.mjs`, and `.env.example`.
 - Added `.py` to `scripts/sanitize-check.mjs` `SCAN_EXTS` and synced `README.md` English docs, directory tree, and `LLM_PROVIDER` default (`mock`).
+
 ## [0.3.0] - 2026-12-26
 
 ### Fixed

@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { ConfigError, isLoopbackHost, loadLocalEnv, readConfig } from './config.mjs';
-import { loadLlmPlugin, makeAdapters } from './providers/index.mjs';
+import { loadVoicePlugins, makeAdapters } from './providers/index.mjs';
 import { attachSession } from './session.mjs';
 
 const VALID_VOICE_CONVERSATION_RE = /^[A-Za-z0-9._:-]{1,80}$/;
@@ -137,7 +137,11 @@ export function extractVoiceWsTicket(req, parsedUrl) {
   return { ticket: '', subprotocol: '', source: 'none' };
 }
 
-export function verifyVoiceWsTicket(ticket, secret, { usedNonces = null, nowMs = Date.now() } = {}) {
+export function verifyVoiceWsTicket(
+  ticket,
+  secret,
+  { usedNonces = null, nowMs = Date.now(), conversationPattern = null } = {},
+) {
   const raw = String(ticket ?? '').trim();
   const key = String(secret ?? '').trim();
   if (!raw || !key) return { ok: false, reason: 'missing_ticket_or_secret' };
@@ -167,7 +171,13 @@ export function verifyVoiceWsTicket(ticket, secret, { usedNonces = null, nowMs =
   const nonce = String(payload.nonce ?? '').trim();
   if (!nonce || nonce.length > 128) return { ok: false, reason: 'missing_nonce' };
   const conv = String(payload.conversation ?? '').trim();
-  if (conv && !VALID_VOICE_CONVERSATION_RE.test(conv)) {
+  let customConvRe = null;
+  if (conversationPattern instanceof RegExp) {
+    customConvRe = conversationPattern;
+  } else if (typeof conversationPattern === 'string' && conversationPattern.trim()) {
+    customConvRe = new RegExp(conversationPattern.trim());
+  }
+  if (conv && (!VALID_VOICE_CONVERSATION_RE.test(conv) || (customConvRe && !customConvRe.test(conv)))) {
     return { ok: false, reason: 'invalid_conversation' };
   }
   if (usedNonces instanceof Map) {
@@ -233,8 +243,21 @@ export async function startServer(config = readConfig()) {
       ? Number(process.env.VOICE_MAX_SESSIONS)
       : 8);
 
-  if (config?.llm?.plugin) {
-    await loadLlmPlugin(config.llm.plugin, config.llm.provider);
+  const pluginList = [
+    ...(Array.isArray(config?.plugins) ? config.plugins : []),
+    ...(config?.llm?.plugin ? [config.llm.plugin] : []),
+  ];
+  if (pluginList.length > 0) {
+    await loadVoicePlugins(pluginList, { expectedLlmProvider: config?.llm?.provider || '' });
+  }
+  const rawConvPattern = String(config?.conversationPattern ?? '').trim();
+  let customConvRe = null;
+  if (rawConvPattern) {
+    try {
+      customConvRe = new RegExp(rawConvPattern);
+    } catch {
+      throw new ConfigError('VOICE_CONVERSATION_PATTERN must be a valid regular expression');
+    }
   }
   const adapters = makeAdapters(config);
   let hosts;
@@ -454,21 +477,30 @@ export async function startServer(config = readConfig()) {
       return;
     }
     let boundConversation = '';
+    let verifiedLeaseId = '';
+    let ticketSource = 'none';
     if (wsSecret) {
-      const { ticket } = extractVoiceWsTicket(req, parsedUrl);
+      const { ticket, source } = extractVoiceWsTicket(req, parsedUrl);
       if (!ticket) {
         socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         return;
       }
-      const verified = verifyVoiceWsTicket(ticket, wsSecret, { usedNonces: usedTicketNonces });
+      const verified = verifyVoiceWsTicket(ticket, wsSecret, {
+        usedNonces: usedTicketNonces,
+        conversationPattern: customConvRe,
+      });
       if (!verified.ok) {
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
         return;
       }
       boundConversation = verified.conversation || '';
+      verifiedLeaseId = verified.leaseId || '';
+      ticketSource = source;
     } else {
       const rawConv = parsedUrl.searchParams.get('conversation')?.trim() || '';
-      boundConversation = VALID_VOICE_CONVERSATION_RE.test(rawConv) ? rawConv : '';
+      boundConversation = (VALID_VOICE_CONVERSATION_RE.test(rawConv) && (!customConvRe || customConvRe.test(rawConv)))
+        ? rawConv
+        : '';
     }
     ws.handleUpgrade(req, socket, head, (client) => {
       client.isAlive = true;
@@ -476,7 +508,12 @@ export async function startServer(config = readConfig()) {
       client.once('close', () => activeSessions.delete(client));
       client.on('pong', () => { client.isAlive = true; });
       client.on('message', () => { client.isAlive = true; });
-      attachSession(client, config, adapters, { conversation: boundConversation });
+      attachSession(client, config, adapters, {
+        conversation: boundConversation,
+        ticketVerified: Boolean(wsSecret),
+        leaseId: verifiedLeaseId,
+        ticketSource,
+      });
     });
   });
 

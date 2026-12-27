@@ -10,8 +10,12 @@ import {
 } from './audio/vad.mjs';
 import { filterFinalTranscript } from './audio/transcript-filter.mjs';
 import { ConversationHistory, heardSpokenParts } from './history.mjs';
+import { composeSessionHooks } from './plugins.mjs';
 import { ProviderError, providerHint } from './providers/index.mjs';
 import { orderedSpeech } from './providers/tts-pipeline.mjs';
+
+const KNOWN_V3_FEATURES = new Set(['recover', 'endpoint', 'early', 'shortFirst', 'buffer', 'noise', 'backchannel']);
+const MAX_BUFFERED_PRE_OPEN_MESSAGES = 128;
 
 const MAX_AUDIO_BYTES = OUTPUT_RATE * 2 * 90;
 const PACKET_BYTES = (OUTPUT_RATE * 2) / 10;
@@ -109,15 +113,61 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   let abandonScore = null;
   let vadReleased = false;
   const recent = [];
-  const history = new ConversationHistory(config.systemPrompt, config.historyTurns);
+  const history = new ConversationHistory(config.systemPrompt, config.historyTurns, {
+    speakerPrefix: config?.speaker?.historyPrefix !== false,
+  });
   const configuredSessionId = String(config?.llm?.sessionId ?? config?.llm?.hook?.sessionId ?? '').trim();
-  const boundConversation = String(handshake?.conversation || config?.llm?.conversation || 'default:main').trim() || 'default:main';
-  const connId = randomUUID().slice(0, 12);
+  const boundConversation = String(
+    handshake?.conversation || config?.llm?.conversation || config?.defaultConversation || 'default:main',
+  ).trim() || 'default:main';
+  const connId = String(handshake?.connId || '').trim() || randomUUID().slice(0, 12);
   const convSlug = boundConversation.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'main';
   const sessionPrefix = (configuredSessionId && configuredSessionId !== 'voice-default')
     ? configuredSessionId
     : 'voice';
-  const boundSessionId = `${sessionPrefix}-${convSlug}-${connId}`;
+  const boundSessionId = String(handshake?.sessionId || '').trim() || `${sessionPrefix}-${convSlug}-${connId}`;
+  const ttsCaps = adapters.ttsCapabilities ?? (
+    config?.tts?.provider === 'breeze'
+      ? { utteranceFade: true, interSentencePauseMs: 60, firstMinLetters: 8, allowTextFallback: true }
+      : { utteranceFade: false, interSentencePauseMs: 0, firstMinLetters: null, allowTextFallback: false }
+  );
+  const interSentencePauseMs = Number.isFinite(Number(ttsCaps.interSentencePauseMs)) && Number(ttsCaps.interSentencePauseMs) > 0
+    ? Math.round(Number(ttsCaps.interSentencePauseMs))
+    : 0;
+  const interSentencePauseBuf = interSentencePauseMs > 0
+    ? (interSentencePauseMs === 60
+        ? INTER_SENTENCE_PAUSE
+        : Buffer.alloc(Math.round((OUTPUT_RATE * interSentencePauseMs) / 1000) * 2))
+    : null;
+  const hooks = composeSessionHooks(config?.sessionHooks, adapters?.sessionHooks);
+  const hookContext = {
+    connId,
+    sessionId: boundSessionId,
+    conversation: boundConversation,
+    handshake: {
+      conversation: boundConversation,
+      ticketVerified: Boolean(handshake?.ticketVerified),
+      leaseId: String(handshake?.leaseId ?? ''),
+      ticketSource: String(handshake?.ticketSource ?? 'none'),
+    },
+    config,
+  };
+  function formatErrorHint(stageName, error) {
+    const status = error?.status ?? error?.httpStatus;
+    if (hooks?.formatTurnError) {
+      try {
+        const custom = hooks.formatTurnError({
+          ...hookContext,
+          stage: stageName,
+          status,
+          kind: error?.kind,
+          error,
+        });
+        if (typeof custom === 'string' && custom.trim()) return custom.trim();
+      } catch { /* fall back to default hint */ }
+    }
+    return providerHint(error?.kind, status);
+  }
   // One optional STT probe per utterance. Never send provisional text to generation.
   let probe = null;
   let defaultEnd = vad.endFrames;
@@ -179,20 +229,45 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   let current = null;
   let closed = false;
   const cueController = new AbortController();
+  const backchannelSource = config?.backchannel?.source === 'tts' ? 'tts' : 'tone';
+  const backchannelCues = Array.isArray(config?.backchannel?.cues) && config.backchannel.cues.length
+    ? config.backchannel.cues.slice(0, 2)
+    : ['嗯。', '嗯？'];
   // Reserved PCM turn zero carries at most two session-local cues, never a history entry.
   async function prepareCues() {
-    for (const text of ['嗯。','嗯？']) {
+    for (const text of backchannelCues) {
       if (closed || current || cueController.signal.aborted) return;
       const chunks = [Buffer.alloc(4)];
       let size = 0;
-      // Public demo samples are synthetic tones. No call to a paid voice provider.
-      const tone = Buffer.alloc(9600);
-      for (let n=0;n<4800;n++) {
-        const hz = text.endsWith('？') ? 170 + n/160 : 190 - n/320;
-        tone.writeInt16LE(Math.round(5000*Math.sin(2*Math.PI*n*hz/24000)*Math.sin(Math.PI*n/4800)),2*n);
+      if (backchannelSource === 'tts') {
+        try {
+          for await (const part of adapters.synthesize(text, cueController.signal)) {
+            if (!part || !part.length) continue;
+            if (size + part.length > 48000) {
+              const remain = 48000 - size;
+              const evenRemain = remain - (remain % 2);
+              if (evenRemain > 0) {
+                chunks.push(part.subarray(0, evenRemain));
+                size += evenRemain;
+              }
+              break;
+            }
+            chunks.push(part);
+            size += part.length;
+          }
+        } catch {
+          return;
+        }
+      } else {
+        // Public demo samples are synthetic tones. No call to a paid voice provider.
+        const tone = Buffer.alloc(9600);
+        for (let n = 0; n < 4800; n += 1) {
+          const hz = text.endsWith('？') || text.endsWith('?') ? 170 + n / 160 : 190 - n / 320;
+          tone.writeInt16LE(Math.round(5000 * Math.sin(2 * Math.PI * n * hz / 24000) * Math.sin(Math.PI * n / 4800)), 2 * n);
+        }
+        chunks.push(tone);
+        size = tone.length;
       }
-      chunks.push(tone);
-      size = tone.length;
       if (size && size <= 48000 && !closed && !current) send(Buffer.concat(chunks));
     }
   }
@@ -441,7 +516,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
         turn: turn.id,
         stage: 'TTS',
         httpStatus: error?.httpStatus,
-        hint: providerHint(error?.kind, error?.httpStatus),
+        hint: formatErrorHint('TTS', error),
       });
     } finally {
       if (previewTurn === turn) previewTurn = null;
@@ -537,10 +612,11 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     let receivedText = false;
     let reply = '';
 
-    const isBreeze = config.tts.provider === 'breeze';
     const firstMinLetters = Number.isFinite(Number(config?.tts?.firstMinLetters)) && Number(config.tts.firstMinLetters) > 0
       ? Math.round(Number(config.tts.firstMinLetters))
-      : (isBreeze ? 8 : undefined);
+      : (Number.isFinite(Number(ttsCaps.firstMinLetters)) && Number(ttsCaps.firstMinLetters) > 0
+        ? Math.round(Number(ttsCaps.firstMinLetters))
+        : undefined);
     const firstLimit = Number.isFinite(Number(config?.tts?.firstLimit)) && Number(config.tts.firstLimit) > 0
       ? Math.round(Number(config.tts.firstLimit))
       : undefined;
@@ -605,8 +681,8 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       try {
         let sentenceIndex = 0;
         for await (const job of orderedSpeech(sentences, adapters.synthesize, config.tts.prefetch ?? 1, signal)) {
-          if (isBreeze && sentenceIndex > 0) await sendPcm(turn, INTER_SENTENCE_PAUSE);
-          const stream = isBreeze ? fadeUtterancePcm(job.audio) : job.audio;
+          if (interSentencePauseBuf && sentenceIndex > 0) await sendPcm(turn, interSentencePauseBuf);
+          const stream = ttsCaps.utteranceFade ? fadeUtterancePcm(job.audio) : job.audio;
           const startSample = turn.sentSamples;
           const drops = turn.droppedDownlinkPackets || 0;
           for await (const bytes of stream) await sendPcm(turn, bytes);
@@ -617,9 +693,9 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       } catch (error) {
         signal.throwIfAborted();
         if (turn.droppedDownlinkPackets) return;
-        if (config.tts.provider !== 'breeze' || !(error instanceof ProviderError)) throw error;
+        if (!ttsCaps.allowTextFallback || !(error instanceof ProviderError)) throw error;
         turn.ttsFallback = true;
-        emit(turn, 'tts:fallback', { httpStatus: error.httpStatus, hint: providerHint(error.kind, error.httpStatus) });
+        emit(turn, 'tts:fallback', { httpStatus: error.httpStatus, hint: formatErrorHint('TTS', error) });
       }
     });
 
@@ -747,7 +823,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
         turn: turn.id,
         stage: error?.stage || 'pipeline',
         httpStatus: error?.status,
-        hint: providerHint(error?.kind, error?.status),
+        hint: formatErrorHint(error?.stage || 'pipeline', error),
       });
     });
   }
@@ -819,7 +895,12 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     }
   }
 
-  socket.on('message', (data, binary) => {
+  let sessionReady = !hooks?.onSessionOpen;
+  let sessionCleanup = null;
+  let closeHooksRan = false;
+  const preOpenMessages = [];
+
+  function dispatchMessage(data, binary) {
     if (closed) return;
     if (binary) {
       if (!vadScorer) {
@@ -842,6 +923,20 @@ export function attachSession(socket, config, adapters, handshake = {}) {
       return;
     }
     handleControl(data.toString());
+  }
+
+  socket.on('message', (data, binary) => {
+    if (closed) return;
+    if (!sessionReady) {
+      if (preOpenMessages.length < MAX_BUFFERED_PRE_OPEN_MESSAGES) {
+        preOpenMessages.push({
+          data: binary ? Buffer.from(data) : data.toString(),
+          binary: Boolean(binary),
+        });
+      }
+      return;
+    }
+    dispatchMessage(data, binary);
   });
 
   function handleControl(raw) {
@@ -854,7 +949,25 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     }
     if (message?.type === 'capabilities' && message.version === 3 && !negotiated && !conversationStarted) {
       negotiated = true;
-      for (const feature of offered) if (Array.isArray(message.features) && message.features.includes(feature)) features.add(feature);
+      const requested = Array.isArray(message.features) ? message.features : [];
+      for (const feature of offered) if (requested.includes(feature)) features.add(feature);
+      if (hooks?.resolveCapabilities) {
+        try {
+          const trialFeatures = Array.isArray(message.trial) ? message.trial : [];
+          const extra = hooks.resolveCapabilities({
+            ...hookContext,
+            offered: [...offered],
+            requested: [...requested],
+            trialFeatures,
+            message,
+          });
+          if (Array.isArray(extra)) {
+            for (const f of extra) {
+              if (KNOWN_V3_FEATURES.has(f) && requested.includes(f)) features.add(f);
+            }
+          }
+        } catch { /* ignore capability hook errors */ }
+      }
       vad.adaptive = features.has('noise');
       send({type:'capabilities:active', features:[...features]});
       if (features.has('backchannel')) void prepareCues().catch(()=>features.delete('backchannel'));
@@ -901,40 +1014,84 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     }
   }
 
-  socket.on('close', () => {
+  function runCloseLifecycle() {
+    if (closeHooksRan) return;
+    closeHooksRan = true;
+    const cleanup = sessionCleanup;
+    sessionCleanup = null;
+    void (async () => {
+      if (typeof cleanup === 'function') {
+        try { await cleanup(); } catch { /* ignore cleanup error */ }
+      }
+      if (hooks?.onSessionClose) {
+        try { await hooks.onSessionClose(hookContext); } catch { /* ignore close hook error */ }
+      }
+    })();
+  }
+
+  function teardownSocket() {
     closed = true;
+    preOpenMessages.length = 0;
     cueController.abort();
     cancelPreview();
     recent.length = 0;
     const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
     releaseVad();
-  });
+    runCloseLifecycle();
+  }
 
-  socket.on('error', () => {
-    closed = true;
-    cueController.abort();
-    cancelPreview();
-    recent.length = 0;
-    const hadPlayed = Boolean(current?.user);
-    cancel(false, hadPlayed, 'disconnected');
-    releaseVad();
-  });
+  socket.on('close', teardownSocket);
+  socket.on('error', teardownSocket);
 
-  send({
-    type: 'ready', capabilities: {version:3, features:offered},
-    sessionId: boundSessionId,
-    conversation: boundConversation,
-    vad: config.vad,
-    modes: {
-      stt: config.stt.provider ?? config.stt.mode,
-      llm: config.llm.provider ?? config.llm.mode,
-      tts: config.tts.provider ?? config.tts.mode,
-    },
-    speaker: {
-      mode: config.speaker?.mode ?? 'off',
-      policy: config.speaker?.policy ?? 'label',
-    },
-  });
-  showHistory();
+  function emitReady() {
+    send({
+      type: 'ready', capabilities: {version:3, features:offered},
+      sessionId: boundSessionId,
+      conversation: boundConversation,
+      vad: config.vad,
+      modes: {
+        stt: config.stt.provider ?? config.stt.mode,
+        llm: config.llm.provider ?? config.llm.mode,
+        tts: config.tts.provider ?? config.tts.mode,
+      },
+      speaker: {
+        mode: config.speaker?.mode ?? 'off',
+        policy: config.speaker?.policy ?? 'label',
+      },
+    });
+    showHistory();
+  }
+
+  if (!hooks?.onSessionOpen) {
+    emitReady();
+  } else {
+    void Promise.resolve()
+      .then(() => hooks.onSessionOpen(hookContext))
+      .then((cleanup) => {
+        if (closed) {
+          if (typeof cleanup === 'function') {
+            void Promise.resolve().then(() => cleanup()).catch(() => {});
+          }
+          return;
+        }
+        sessionCleanup = typeof cleanup === 'function' ? cleanup : null;
+        sessionReady = true;
+        emitReady();
+        while (preOpenMessages.length && !closed) {
+          const msg = preOpenMessages.shift();
+          dispatchMessage(msg.data, msg.binary);
+        }
+      })
+      .catch((err) => {
+        if (closed) return;
+        closed = true;
+        preOpenMessages.length = 0;
+        closeHooksRan = true;
+        const code = Number.isInteger(err?.wsCode) ? err.wsCode : 1011;
+        try {
+          socket.close(code, 'Session initialization failed');
+        } catch { /* ignore */ }
+      });
+  }
 }

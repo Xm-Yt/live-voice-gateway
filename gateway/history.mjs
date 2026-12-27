@@ -24,9 +24,10 @@ function formatSpeakerUserContent(text, speaker) {
 export class ConversationHistory {
   entries = [];
 
-  constructor(systemPrompt, limit) {
+  constructor(systemPrompt, limit, { speakerPrefix = true } = {}) {
     this.systemPrompt = systemPrompt;
     this.limit = limit;
+    this.speakerPrefix = speakerPrefix !== false;
   }
 
   record(turn, interrupted = false, reason = '') {
@@ -74,14 +75,15 @@ export class ConversationHistory {
   }
 
   messages(user, speaker = null) {
+    const formatUser = (text, spk) => (this.speakerPrefix ? formatSpeakerUserContent(text, spk) : String(text ?? ''));
     const messages = [{ role: 'system', content: this.systemPrompt }];
     for (const entry of this.entries) {
       messages.push(
-        { role: 'user', content: formatSpeakerUserContent(entry.user, entry.speaker) },
+        { role: 'user', content: formatUser(entry.user, entry.speaker) },
         { role: 'assistant', content: entry.assistant },
       );
     }
-    messages.push({ role: 'user', content: formatSpeakerUserContent(user, speaker) });
+    messages.push({ role: 'user', content: formatUser(user, speaker) });
     return messages;
   }
 

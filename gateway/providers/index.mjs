@@ -3,6 +3,30 @@ import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { AudioFormatError, normalizeAudio } from '../audio/normalizer.mjs';
 import { OUTPUT_RATE } from '../audio/vad.mjs';
+import {
+  clearSessionHooks,
+  composeSessionHooks,
+  getSttProvider,
+  getTtsProvider,
+  hasLlmProvider,
+  hasSttProvider,
+  hasTtsProvider,
+  listLlmProviders,
+  listSessionHooks,
+  listSttProviders,
+  listTtsProviders,
+  loadLlmPlugin,
+  loadVoicePlugin,
+  loadVoicePlugins,
+  registerLlmProvider,
+  registerSessionHooks,
+  registerSttProvider,
+  registerTtsProvider,
+  unregisterLlmProvider,
+  unregisterSessionHooks,
+  unregisterSttProvider,
+  unregisterTtsProvider,
+} from '../plugins.mjs';
 import { ProviderError } from '../provider-error.mjs';
 import { breezeCloneSpeech } from './breeze.mjs';
 import { createLlmProvider } from './llm.mjs';
@@ -15,7 +39,28 @@ import { ttsRequest } from './tts-request.mjs';
 import { wavFromPcm } from './wav.mjs';
 
 export { ProviderError, providerHint } from '../provider-error.mjs';
-export { hasLlmProvider, listLlmProviders, loadLlmPlugin, registerLlmProvider, unregisterLlmProvider } from './llm.mjs';
+export {
+  clearSessionHooks,
+  composeSessionHooks,
+  hasLlmProvider,
+  hasSttProvider,
+  hasTtsProvider,
+  listLlmProviders,
+  listSessionHooks,
+  listSttProviders,
+  listTtsProviders,
+  loadLlmPlugin,
+  loadVoicePlugin,
+  loadVoicePlugins,
+  registerLlmProvider,
+  registerSessionHooks,
+  registerSttProvider,
+  registerTtsProvider,
+  unregisterLlmProvider,
+  unregisterSessionHooks,
+  unregisterSttProvider,
+  unregisterTtsProvider,
+};
 export { createSpeakerProvider } from './speaker.mjs';
 export { SpeakerStore } from '../speaker/store.mjs';
 export { wavFromPcm } from './wav.mjs';
@@ -243,11 +288,104 @@ async function* synthesize(config, text, signal, observe) {
   yield* withDeadline(config, signal, (limited) => normalizedSpeech(config, stream, request, limited, observe));
 }
 
+const BREEZE_DEFAULT_CAPABILITIES = Object.freeze({
+  utteranceFade: true,
+  interSentencePauseMs: 60,
+  firstMinLetters: 8,
+  allowTextFallback: true,
+});
+
+function resolveTtsCapabilities(ttsConfig, providerCaps = null) {
+  const base = ttsConfig?.provider === 'breeze'
+    ? { ...BREEZE_DEFAULT_CAPABILITIES }
+    : { utteranceFade: false, interSentencePauseMs: 0, firstMinLetters: null, allowTextFallback: false };
+  const merged = { ...base, ...(providerCaps && typeof providerCaps === 'object' ? providerCaps : {}) };
+  if (typeof ttsConfig?.utteranceFade === 'boolean') merged.utteranceFade = ttsConfig.utteranceFade;
+  if (Number.isFinite(Number(ttsConfig?.interSentencePauseMs)) && Number(ttsConfig.interSentencePauseMs) >= 0) {
+    merged.interSentencePauseMs = Math.round(Number(ttsConfig.interSentencePauseMs));
+  }
+  if (Number.isFinite(Number(ttsConfig?.firstMinLetters)) && Number(ttsConfig.firstMinLetters) > 0) {
+    merged.firstMinLetters = Math.round(Number(ttsConfig.firstMinLetters));
+  }
+  if (typeof ttsConfig?.allowTextFallback === 'boolean') merged.allowTextFallback = ttsConfig.allowTextFallback;
+  return merged;
+}
+
+function createCustomSttAdapter(sttConfig) {
+  const factory = getSttProvider(sttConfig?.provider);
+  if (!factory) {
+    if (sttConfig?.mode === 'custom') {
+      throw new Error(`Custom STT provider "${sttConfig.provider}" is not registered`);
+    }
+    return null;
+  }
+  const instance = factory(sttConfig, { wavFromPcm, stageSignal, requestFailure, ProviderError });
+  if (typeof instance === 'function') {
+    return { transcribe: instance };
+  }
+  if (!instance || typeof instance.transcribe !== 'function') {
+    throw new Error(`Custom STT provider "${sttConfig.provider}" must return a transcribe() function`);
+  }
+  return instance;
+}
+
+function createCustomTtsAdapter(ttsConfig) {
+  const factory = getTtsProvider(ttsConfig?.provider);
+  if (!factory) {
+    if (ttsConfig?.mode === 'custom') {
+      throw new Error(`Custom TTS provider "${ttsConfig.provider}" is not registered`);
+    }
+    return null;
+  }
+  const instance = factory(ttsConfig, {
+    normalizeAudio,
+    normalizedSpeech,
+    withDeadline,
+    requestFailure,
+    ProviderError,
+  });
+  if (typeof instance === 'function') {
+    return {
+      synthesize: instance,
+      capabilities: resolveTtsCapabilities(ttsConfig),
+    };
+  }
+  if (!instance || (typeof instance.synthesize !== 'function' && typeof instance.stream !== 'function')) {
+    throw new Error(`Custom TTS provider "${ttsConfig.provider}" must return a stream() or synthesize() generator`);
+  }
+  const capabilities = resolveTtsCapabilities(ttsConfig, instance.capabilities);
+  const synth = typeof instance.synthesize === 'function'
+    ? (text, signal, observe) => instance.synthesize(text, signal, observe)
+    : async function* customNormalizedStream(text, signal, observe) {
+        if (!String(text ?? '').trim()) return;
+        const normCfg = {
+          inputFormat: ttsConfig.inputFormat || 'auto',
+          pcmRate: ttsConfig.pcmRate || OUTPUT_RATE,
+          pcmChannels: ttsConfig.pcmChannels || 1,
+          httpMode: ttsConfig.httpMode || 'stream',
+          ...ttsConfig,
+        };
+        try {
+          yield* normalizedSpeech(normCfg, instance.stream, text, signal, observe);
+        } catch (error) {
+          throw requestFailure(error, signal);
+        }
+      };
+  return {
+    synthesize: synth,
+    capabilities,
+    close: typeof instance.close === 'function' ? () => instance.close() : undefined,
+  };
+}
+
 export function makeAdapters(config) {
-  const senseVoice = config.stt?.provider === 'sensevoice-stdio'
+  const customStt = config.stt?.mode !== 'mock' ? createCustomSttAdapter(config.stt) : null;
+  const senseVoice = !customStt && config.stt?.provider === 'sensevoice-stdio'
     ? new SenseVoiceStt(config.stt, wavFromPcm)
     : null;
   const llm = createLlmProvider(config.llm, withDeadline);
+  const customTts = config.tts?.mode !== 'mock' ? createCustomTtsAdapter(config.tts) : null;
+  const ttsCapabilities = customTts ? customTts.capabilities : resolveTtsCapabilities(config.tts);
   const speaker = createSpeakerProvider(config.speaker);
   const sileroVad = config.vadProvider?.provider === 'silero-stdio'
     ? new SileroVadStdioProvider(config.vadProvider)
@@ -255,19 +393,34 @@ export function makeAdapters(config) {
   return {
     vadScorer: sileroVad,
     warmupVad: sileroVad ? () => sileroVad.warmup() : undefined,
-    transcribe: senseVoice
-      ? (pcm, signal, onFirstByte) => senseVoice.transcribe(pcm, signal, onFirstByte)
-      : (pcm, signal, onFirstByte) => transcribe(config.stt, pcm, signal, onFirstByte),
-    warmupStt: senseVoice ? (signal) => senseVoice.warmup(signal) : undefined,
+    transcribe: customStt
+      ? (pcm, signal, onFirstByte) => customStt.transcribe(pcm, signal, onFirstByte)
+      : senseVoice
+        ? (pcm, signal, onFirstByte) => senseVoice.transcribe(pcm, signal, onFirstByte)
+        : (pcm, signal, onFirstByte) => transcribe(config.stt, pcm, signal, onFirstByte),
+    warmupStt: customStt?.warmup
+      ? (signal) => customStt.warmup(signal)
+      : senseVoice
+        ? (signal) => senseVoice.warmup(signal)
+        : undefined,
     identifySpeaker: speaker.identify,
     extractSpeakerEmbedding: speaker.extractEmbedding,
     speakerStore: speaker.store,
     warmupSpeaker: speaker.warmup,
     close: async () => {
-      await Promise.all([senseVoice?.close(), speaker.close(), sileroVad?.close()]);
+      await Promise.all([
+        customStt?.close?.(),
+        senseVoice?.close(),
+        customTts?.close?.(),
+        speaker.close(),
+        sileroVad?.close(),
+      ]);
     },
     generate: llm.generate,
     commitTurn: llm.commitTurn,
-    synthesize: (text, signal, observe) => synthesize(config.tts, text, signal, observe),
+    ttsCapabilities,
+    synthesize: customTts
+      ? (text, signal, observe) => customTts.synthesize(text, signal, observe)
+      : (text, signal, observe) => synthesize(config.tts, text, signal, observe),
   };
 }

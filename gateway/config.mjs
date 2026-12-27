@@ -2,7 +2,14 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VAD_SETTINGS } from './audio/vad.mjs';
-import { hasLlmProvider } from './providers/llm.mjs';
+import {
+  BUILTIN_LLM_PROVIDERS,
+  BUILTIN_STT_PROVIDERS,
+  BUILTIN_TTS_PROVIDERS,
+  hasLlmProvider,
+  hasSttProvider,
+  hasTtsProvider,
+} from './plugins.mjs';
 import { parseTtsTemplate } from './providers/tts-request.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
@@ -10,6 +17,9 @@ const DEFAULT_PROMPT =
   'You are in a real-time voice call. Respond naturally and concisely in spoken language (1 to 3 sentences). Avoid Markdown, code blocks, or emojis.';
 
 const VALID_HOST_ENTRY_RE = /^(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::\d{1,5})?$/i;
+const VALID_VOICE_CONVERSATION_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const VALID_HTTP_HEADER_RE = /^[A-Za-z0-9-]{1,64}$/;
+const VALID_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
 export function isLoopbackHost(host) {
   const clean = String(host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -205,6 +215,40 @@ function executablePath(env, name) {
   throw new ConfigError(`${name} must be an absolute path to an existing file`);
 }
 
+function optionalBool(env, name) {
+  if (!env[name]?.trim()) return undefined;
+  return choice(env, name, ['0', '1']) === '1';
+}
+
+function optionalInt(env, name, min, max) {
+  if (!env[name]?.trim()) return undefined;
+  return number(env, name, min, min, max);
+}
+
+function resolvePluginFile(rawSpec, envName) {
+  const resolvedPlugin = resolve(ROOT, rawSpec);
+  const ext = extname(resolvedPlugin).toLowerCase();
+  if (!['.mjs', '.js'].includes(ext) || !existsSync(resolvedPlugin) || !statSync(resolvedPlugin).isFile()) {
+    throw new ConfigError(`${envName} must point to an existing .mjs or .js file`);
+  }
+  return resolvedPlugin;
+}
+
+function parsePluginPaths(env) {
+  const paths = [];
+  const rawList = String(env.VOICE_PLUGIN ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  for (const spec of rawList) {
+    const resolved = resolvePluginFile(spec, 'VOICE_PLUGIN');
+    if (!paths.includes(resolved)) paths.push(resolved);
+  }
+  const legacyRaw = env.VOICE_LLM_PLUGIN?.trim() || '';
+  if (legacyRaw) {
+    const resolved = resolvePluginFile(legacyRaw, 'VOICE_LLM_PLUGIN');
+    if (!paths.includes(resolved)) paths.push(resolved);
+  }
+  return paths;
+}
+
 function readHookConfig(env, requireTurnUrl = false) {
   const baseRaw = env.VOICE_HOOK_BASE_URL?.trim() || (requireTurnUrl ? 'http://127.0.0.1:4000' : '');
   const baseUrl = baseRaw ? optionalEndpoint(baseRaw, ['http:', 'https:']) : null;
@@ -214,12 +258,17 @@ function readHookConfig(env, requireTurnUrl = false) {
   const commitUrl = env.VOICE_HOOK_COMMIT_URL?.trim()
     ? optionalEndpoint(env.VOICE_HOOK_COMMIT_URL, ['http:', 'https:'])
     : (baseUrl ? optionalEndpoint(baseUrl.href, ['http:', 'https:'], '/voice/commit') : null);
+  const authHeader = env.VOICE_HOOK_AUTH_HEADER?.trim() || '';
+  if (authHeader && !VALID_HTTP_HEADER_RE.test(authHeader)) {
+    throw new ConfigError('VOICE_HOOK_AUTH_HEADER must be a valid HTTP header name');
+  }
 
   return {
     baseUrl,
     turnUrl,
     commitUrl,
     token: env.VOICE_HOOK_TOKEN?.trim() || '',
+    authHeader,
     sessionId: env.VOICE_HOOK_SESSION_ID?.trim() || 'voice-default',
     commitTimeoutMs: number(env, 'VOICE_HOOK_COMMIT_TIMEOUT_MS', 2000, 100, 30000),
   };
@@ -234,29 +283,23 @@ const PROVIDERS = {
 export function readProviderConfig(name, env = process.env, forceMock = false) {
   const spec = PROVIDERS[name];
   const prefix = name.toUpperCase();
+  const pluginPaths = parsePluginPaths(env);
+  const hasAnyPlugin = pluginPaths.length > 0;
 
   if (name === 'llm') {
     const rawProvider = env.LLM_PROVIDER?.trim() || '';
     const rawMode = env.LLM_MODE?.trim() || '';
     const pluginRaw = env.VOICE_LLM_PLUGIN?.trim() || '';
-    let pluginPath = '';
-    if (pluginRaw) {
-      const resolvedPlugin = resolve(ROOT, pluginRaw);
-      const ext = extname(resolvedPlugin).toLowerCase();
-      if (!['.mjs', '.js'].includes(ext) || !existsSync(resolvedPlugin) || !statSync(resolvedPlugin).isFile()) {
-        throw new ConfigError('VOICE_LLM_PLUGIN must point to an existing .mjs or .js file');
-      }
-      pluginPath = resolvedPlugin;
-    }
+    const pluginPath = pluginRaw ? resolvePluginFile(pluginRaw, 'VOICE_LLM_PLUGIN') : '';
 
     const mode = forceMock ? 'mock' : (rawMode ? choice(env, 'LLM_MODE', ['mock', 'openai']) : 'mock');
-    const builtinProviders = ['openai', 'webhook', 'mock', 'generic'];
+    const builtinProviders = [...BUILTIN_LLM_PROVIDERS];
     let provider;
     if (forceMock) {
       provider = 'mock';
     } else if (!rawProvider || rawProvider === 'generic') {
       provider = mode;
-    } else if (builtinProviders.includes(rawProvider) || hasLlmProvider(rawProvider) || pluginPath) {
+    } else if (BUILTIN_LLM_PROVIDERS.has(rawProvider) || hasLlmProvider(rawProvider) || hasAnyPlugin) {
       provider = rawProvider;
     } else {
       throw new ConfigError(`LLM_PROVIDER must be one of: ${builtinProviders.join(', ')} (or a registered custom provider)`);
@@ -292,6 +335,7 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
         commitUrl: hook.commitUrl,
         sessionId: hook.sessionId,
         token: hook.token,
+        authHeader: hook.authHeader,
         commitTimeoutMs: hook.commitTimeoutMs,
         maxTokens,
         timeoutMs,
@@ -319,14 +363,36 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
   }
 
   if (name === 'stt' && !forceMock) {
-    const sttProvider = choice(env, 'STT_PROVIDER', ['generic', 'sensevoice-stdio', 'openai']);
+    const rawSttProvider = env.STT_PROVIDER?.trim() || 'generic';
+    if (!BUILTIN_STT_PROVIDERS.has(rawSttProvider)) {
+      if (hasSttProvider(rawSttProvider) || hasAnyPlugin) {
+        return {
+          mode: 'custom',
+          provider: rawSttProvider,
+          timeoutMs: number(env, 'STT_TIMEOUT_MS', spec.timeout, 100, 180000),
+          model: env.STT_MODEL?.trim() || undefined,
+          language: env.STT_LANGUAGE?.trim() || undefined,
+          url: env.STT_BASE_URL?.trim() ? optionalEndpoint(env.STT_BASE_URL, ['http:', 'https:']) : null,
+          key: env.STT_API_KEY?.trim() || '',
+        };
+      }
+      throw new ConfigError(
+        `STT_PROVIDER must be one of: ${[...BUILTIN_STT_PROVIDERS].join(', ')} (or a registered custom provider)`,
+      );
+    }
+    const sttProvider = rawSttProvider;
     if (sttProvider === 'sensevoice-stdio') {
+      const modelEnv = env.STT_MODEL_ENV?.trim() || 'ASR_MODEL_DIR';
+      if (!VALID_ENV_NAME_RE.test(modelEnv)) {
+        throw new ConfigError('STT_MODEL_ENV must be a valid environment variable name');
+      }
       return {
         mode: 'stdio',
         provider: 'sensevoice-stdio',
         python: executablePath(env, 'STT_PYTHON'),
         script: executablePath(env, 'STT_SCRIPT'),
         modelDir: env.STT_MODEL_DIR?.trim() || '',
+        modelEnv,
         readyTimeoutMs: number(env, 'STT_READY_TIMEOUT_MS', 15000, 100, 180000),
         timeoutMs: number(env, 'STT_TIMEOUT_MS', spec.timeout, 100, 180000),
         maxQueue: number(env, 'SENSEVOICE_MAX_QUEUE', 4, 1, 64),
@@ -349,7 +415,42 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
   }
 
   if (name === 'tts' && !forceMock) {
-    const ttsProvider = choice(env, 'TTS_PROVIDER', ['generic', 'breeze', 'openai']);
+    const rawTtsProvider = env.TTS_PROVIDER?.trim() || 'generic';
+    const utteranceFade = optionalBool(env, 'TTS_UTTERANCE_FADE');
+    const interSentencePauseMs = optionalInt(env, 'TTS_INTER_SENTENCE_PAUSE_MS', 0, 1000);
+    const allowTextFallback = optionalBool(env, 'TTS_ALLOW_TEXT_FALLBACK');
+    const capOverrides = {
+      ...(utteranceFade !== undefined ? { utteranceFade } : {}),
+      ...(interSentencePauseMs !== undefined ? { interSentencePauseMs } : {}),
+      ...(allowTextFallback !== undefined ? { allowTextFallback } : {}),
+    };
+
+    if (!BUILTIN_TTS_PROVIDERS.has(rawTtsProvider)) {
+      if (hasTtsProvider(rawTtsProvider) || hasAnyPlugin) {
+        const firstMinLetters = env.TTS_FIRST_MIN_LETTERS?.trim()
+          ? number(env, 'TTS_FIRST_MIN_LETTERS', 8, 4, 30)
+          : null;
+        return {
+          mode: 'custom',
+          provider: rawTtsProvider,
+          timeoutMs: number(env, 'TTS_TIMEOUT_MS', spec.timeout, 100, 180000),
+          prefetch: number(env, 'TTS_PREFETCH', 1, 1, 4),
+          firstMinLetters,
+          inputFormat: choice(env, 'TTS_INPUT_FORMAT', ['auto', 'wav', 'pcm']),
+          pcmRate: number(env, 'TTS_PCM_RATE', 24000, 8000, 96000),
+          pcmChannels: number(env, 'TTS_PCM_CHANNELS', 1, 1, 8),
+          httpMode: choice(env, 'TTS_HTTP_MODE', ['stream', 'sentence']),
+          voice: env.TTS_VOICE?.trim() || undefined,
+          key: env.TTS_API_KEY?.trim() || '',
+          url: env.TTS_URL?.trim() ? optionalEndpoint(env.TTS_URL, ['http:', 'https:', 'ws:', 'wss:']) : null,
+          ...capOverrides,
+        };
+      }
+      throw new ConfigError(
+        `TTS_PROVIDER must be one of: ${[...BUILTIN_TTS_PROVIDERS].join(', ')} (or a registered custom provider)`,
+      );
+    }
+    const ttsProvider = rawTtsProvider;
     if (ttsProvider === 'breeze') {
       const voice = env.BREEZE_VOICE?.trim();
       if (!voice) throw new ConfigError('Missing BREEZE_VOICE (registered Breeze voice ID)');
@@ -369,6 +470,7 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
         totalTimeoutMs: number(env, 'BREEZE_TOTAL_TIMEOUT_MS', 60000, 100, 2147483647),
         prefetch: number(env, 'TTS_PREFETCH', 2, 1, 4),
         firstMinLetters,
+        ...capOverrides,
       };
     }
     if (ttsProvider === 'openai') {
@@ -392,6 +494,7 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
         prefetch: number(env, 'TTS_PREFETCH', 1, 1, 4),
         firstMinLetters,
         httpMode: choice(env, 'TTS_HTTP_MODE', ['stream', 'sentence']),
+        ...capOverrides,
       };
     }
   }
@@ -427,6 +530,9 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
   const firstMinLetters = env.TTS_FIRST_MIN_LETTERS?.trim()
     ? number(env, 'TTS_FIRST_MIN_LETTERS', 8, 4, 30)
     : null;
+  const utteranceFade = optionalBool(env, 'TTS_UTTERANCE_FADE');
+  const interSentencePauseMs = optionalInt(env, 'TTS_INTER_SENTENCE_PAUSE_MS', 0, 1000);
+  const allowTextFallback = optionalBool(env, 'TTS_ALLOW_TEXT_FALLBACK');
   return {
     mode,
     timeoutMs,
@@ -441,6 +547,9 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
     firstMinLetters,
     httpMode,
     template,
+    ...(utteranceFade !== undefined ? { utteranceFade } : {}),
+    ...(interSentencePauseMs !== undefined ? { interSentencePauseMs } : {}),
+    ...(allowTextFallback !== undefined ? { allowTextFallback } : {}),
   };
 }
 
@@ -468,6 +577,7 @@ function readSpeakerConfig(env, forceMock = false) {
   const storeRaw = env.SPEAKER_STORE_PATH?.trim() || './data/speakers.json';
   const storePath = resolve(ROOT, storeRaw);
   const apiToken = env.SPEAKER_API_TOKEN?.trim() || '';
+  const historyPrefix = choice(env, 'SPEAKER_HISTORY_PREFIX', ['1', '0']) === '1';
 
   const base = {
     mode,
@@ -477,6 +587,7 @@ function readSpeakerConfig(env, forceMock = false) {
     shortFallback,
     storePath,
     apiToken,
+    historyPrefix,
   };
 
   if (mode === 'off' || mode === 'mock') {
@@ -539,6 +650,31 @@ export function readConfig(env = process.env, forceMock = false) {
   const publicOrigin = parsePublicOrigin(env.VOICE_PUBLIC_ORIGIN);
   const allowedOrigins = parseAllowedOrigins(env.VOICE_ALLOWED_ORIGINS);
   const maxSessions = number(env, 'VOICE_MAX_SESSIONS', 8, 1, 10000);
+  const plugins = parsePluginPaths(env);
+
+  const conversationPattern = env.VOICE_CONVERSATION_PATTERN?.trim() || '';
+  let conversationRegex = null;
+  if (conversationPattern) {
+    try {
+      conversationRegex = new RegExp(conversationPattern);
+    } catch {
+      throw new ConfigError('VOICE_CONVERSATION_PATTERN must be a valid regular expression');
+    }
+  }
+  const defaultConversation = env.VOICE_DEFAULT_CONVERSATION?.trim() || 'default:main';
+  if (!VALID_VOICE_CONVERSATION_RE.test(defaultConversation)
+    || (conversationRegex && !conversationRegex.test(defaultConversation))) {
+    throw new ConfigError('VOICE_DEFAULT_CONVERSATION does not match allowed conversation format');
+  }
+
+  const backchannelSource = choice(env, 'VOICE_BACKCHANNEL_SOURCE', ['tone', 'tts']);
+  const backchannelCuesRaw = env.VOICE_BACKCHANNEL_CUES?.trim() || '';
+  const backchannelCues = backchannelCuesRaw
+    ? backchannelCuesRaw.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 2)
+    : ['嗯。', '嗯？'];
+  if (backchannelCuesRaw && backchannelCues.length === 0) {
+    throw new ConfigError('VOICE_BACKCHANNEL_CUES must contain at least one non-empty cue');
+  }
 
   return {
     port: number(env, 'PORT', 18765, 0, 65535),
@@ -549,6 +685,13 @@ export function readConfig(env = process.env, forceMock = false) {
     publicOrigin,
     allowedOrigins,
     maxSessions,
+    plugins,
+    defaultConversation,
+    conversationPattern,
+    backchannel: {
+      source: backchannelSource,
+      cues: backchannelCues,
+    },
     systemPrompt: systemPrompt(env),
     features: Object.entries({
       recover: 'RECOVERABLE_BARGE_IN', endpoint: 'ADAPTIVE_ENDPOINTING',

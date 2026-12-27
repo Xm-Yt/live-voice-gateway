@@ -49,9 +49,16 @@ export class SenseVoiceStt {
   #spawn() {
     let child;
     try {
+      const extraEnv = {};
+      if (this.config.modelDir) {
+        extraEnv.ASR_MODEL_DIR = this.config.modelDir;
+        if (this.config.modelEnv && this.config.modelEnv !== 'ASR_MODEL_DIR') {
+          extraEnv[this.config.modelEnv] = this.config.modelDir;
+        }
+      }
       child = this.launch(this.config.python, ['-B', this.config.script, '--serve'], {
         windowsHide: true,
-        env: pythonEnvironment(this.config.modelDir ? { ASR_MODEL_DIR: this.config.modelDir } : {}),
+        env: pythonEnvironment(extraEnv),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch {
@@ -199,7 +206,7 @@ export class SenseVoiceStt {
       const id = ++this.#id;
       request = deferred();
       worker.pending = { id, resolve: request.resolve, reject: request.reject };
-      worker.child.stdin.write(JSON.stringify({ id, wav_path: path }) + '\n');
+      worker.child.stdin.write(JSON.stringify({ id, wav_path: path, path }) + '\n');
       const text = await waitFor(request.promise, signal);
       completed = true;
       onResult?.();

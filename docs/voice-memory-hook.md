@@ -19,6 +19,10 @@ There are two lifecycle hooks corresponding to the two phases of a voice turn:
   - `Content-Type: application/json`
   - `Accept: text/event-stream`
   - `Authorization: Bearer <VOICE_HOOK_TOKEN>` & `x-voice-hook-token: <VOICE_HOOK_TOKEN>` (if `VOICE_HOOK_TOKEN` is set)
+  - `<VOICE_HOOK_AUTH_HEADER>: <VOICE_HOOK_TOKEN>` (optional extra header if `VOICE_HOOK_AUTH_HEADER` is configured, e.g. `X-Custom-Auth`)
+- **Configuration Notes**:
+  - `VOICE_DEFAULT_CONVERSATION` sets the fallback `conversation` value (default `default:main`) when a WebSocket session does not specify one; optional `VOICE_CONVERSATION_PATTERN` enforces a regex on all conversation IDs.
+  - Structured `speaker` metadata is always sent when speaker recognition is enabled. Set `SPEAKER_HISTORY_PREFIX=0` if your backend handles `speaker` natively and does not want `[Speaker: Name] ` prepended to `messages[].content`.
 - **JSON Body**:
   ```json
   {
@@ -82,6 +86,7 @@ Because a user can interrupt the assistant mid-sentence, **only the actually pla
 - **Headers**:
   - `Content-Type: application/json`
   - `Authorization: Bearer <VOICE_HOOK_TOKEN>` & `x-voice-hook-token: <VOICE_HOOK_TOKEN>` (if configured)
+  - `<VOICE_HOOK_AUTH_HEADER>: <VOICE_HOOK_TOKEN>` (if `VOICE_HOOK_AUTH_HEADER` is configured)
 - **JSON Body**:
   ```json
   {
