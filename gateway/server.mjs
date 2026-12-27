@@ -243,10 +243,14 @@ export async function startServer(config = readConfig()) {
       ? Number(process.env.VOICE_MAX_SESSIONS)
       : 8);
 
-  const pluginList = [
+  const pluginList = [];
+  for (const spec of [
     ...(Array.isArray(config?.plugins) ? config.plugins : []),
     ...(config?.llm?.plugin ? [config.llm.plugin] : []),
-  ];
+  ]) {
+    const key = String(spec ?? '').trim();
+    if (key && !pluginList.includes(key)) pluginList.push(key);
+  }
   if (pluginList.length > 0) {
     await loadVoicePlugins(pluginList, { expectedLlmProvider: config?.llm?.provider || '' });
   }
@@ -498,9 +502,13 @@ export async function startServer(config = readConfig()) {
       ticketSource = source;
     } else {
       const rawConv = parsedUrl.searchParams.get('conversation')?.trim() || '';
-      boundConversation = (VALID_VOICE_CONVERSATION_RE.test(rawConv) && (!customConvRe || customConvRe.test(rawConv)))
-        ? rawConv
-        : '';
+      if (rawConv) {
+        if (!VALID_VOICE_CONVERSATION_RE.test(rawConv) || (customConvRe && !customConvRe.test(rawConv))) {
+          socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          return;
+        }
+        boundConversation = rawConv;
+      }
     }
     ws.handleUpgrade(req, socket, head, (client) => {
       client.isAlive = true;

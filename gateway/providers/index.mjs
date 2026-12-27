@@ -295,11 +295,50 @@ const BREEZE_DEFAULT_CAPABILITIES = Object.freeze({
   allowTextFallback: true,
 });
 
+function coerceCapabilityBool(value) {
+  if (typeof value === 'boolean') return value;
+  if (value === 0 || value === 1) return Boolean(value);
+  if (value === '0' || value === '1') return value === '1';
+  return undefined;
+}
+
+function coerceCapabilityInt(value, min, max) {
+  if (value === undefined || value === null || value === '') return undefined;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) return undefined;
+  return parsed;
+}
+
+function applyDeclaredTtsCapabilities(target, caps) {
+  if (!caps || typeof caps !== 'object') return target;
+  const utteranceFade = coerceCapabilityBool(caps.utteranceFade);
+  if (utteranceFade !== undefined) target.utteranceFade = utteranceFade;
+  else if (caps.utteranceFade !== undefined) {
+    console.warn('[voice-plugin] ignoring invalid TTS capability utteranceFade:', caps.utteranceFade);
+  }
+  const interSentencePauseMs = coerceCapabilityInt(caps.interSentencePauseMs, 0, 1000);
+  if (interSentencePauseMs !== undefined) target.interSentencePauseMs = interSentencePauseMs;
+  else if (caps.interSentencePauseMs !== undefined) {
+    console.warn('[voice-plugin] ignoring invalid TTS capability interSentencePauseMs:', caps.interSentencePauseMs);
+  }
+  const firstMinLetters = coerceCapabilityInt(caps.firstMinLetters, 4, 30);
+  if (firstMinLetters !== undefined) target.firstMinLetters = firstMinLetters;
+  else if (caps.firstMinLetters !== undefined && caps.firstMinLetters !== null) {
+    console.warn('[voice-plugin] ignoring invalid TTS capability firstMinLetters:', caps.firstMinLetters);
+  }
+  const allowTextFallback = coerceCapabilityBool(caps.allowTextFallback);
+  if (allowTextFallback !== undefined) target.allowTextFallback = allowTextFallback;
+  else if (caps.allowTextFallback !== undefined) {
+    console.warn('[voice-plugin] ignoring invalid TTS capability allowTextFallback:', caps.allowTextFallback);
+  }
+  return target;
+}
+
 function resolveTtsCapabilities(ttsConfig, providerCaps = null) {
   const base = ttsConfig?.provider === 'breeze'
     ? { ...BREEZE_DEFAULT_CAPABILITIES }
     : { utteranceFade: false, interSentencePauseMs: 0, firstMinLetters: null, allowTextFallback: false };
-  const merged = { ...base, ...(providerCaps && typeof providerCaps === 'object' ? providerCaps : {}) };
+  const merged = applyDeclaredTtsCapabilities({ ...base }, providerCaps);
   if (typeof ttsConfig?.utteranceFade === 'boolean') merged.utteranceFade = ttsConfig.utteranceFade;
   if (Number.isFinite(Number(ttsConfig?.interSentencePauseMs)) && Number(ttsConfig.interSentencePauseMs) >= 0) {
     merged.interSentencePauseMs = Math.round(Number(ttsConfig.interSentencePauseMs));
@@ -309,6 +348,41 @@ function resolveTtsCapabilities(ttsConfig, providerCaps = null) {
   }
   if (typeof ttsConfig?.allowTextFallback === 'boolean') merged.allowTextFallback = ttsConfig.allowTextFallback;
   return merged;
+}
+
+function customTtsNormConfig(ttsConfig) {
+  return {
+    inputFormat: ttsConfig.inputFormat || 'auto',
+    pcmRate: ttsConfig.pcmRate || OUTPUT_RATE,
+    pcmChannels: ttsConfig.pcmChannels || 1,
+    httpMode: ttsConfig.httpMode || 'stream',
+    ...ttsConfig,
+  };
+}
+
+function wrapNormalizedCustomTts(ttsConfig, streamFn) {
+  return async function* customNormalizedStream(text, signal, observe) {
+    if (!String(text ?? '').trim()) return;
+    const wrappedStream = async function* wrappedCustomStream(cfg, request, limited, metadata) {
+      yield* streamFn(cfg, request, limited, metadata, observe);
+    };
+    try {
+      yield* normalizedSpeech(customTtsNormConfig(ttsConfig), wrappedStream, text, signal, observe);
+    } catch (error) {
+      throw requestFailure(error, signal);
+    }
+  };
+}
+
+async function transcribeWithDeadline(sttConfig, signal, run) {
+  const timeoutMs = Number(sttConfig?.timeoutMs);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return run(signal);
+  const limited = stageSignal(signal, timeoutMs);
+  try {
+    return await run(limited);
+  } catch (error) {
+    throw requestFailure(error, limited);
+  }
 }
 
 function createCustomSttAdapter(sttConfig) {
@@ -346,7 +420,9 @@ function createCustomTtsAdapter(ttsConfig) {
   });
   if (typeof instance === 'function') {
     return {
-      synthesize: instance,
+      synthesize: wrapNormalizedCustomTts(ttsConfig, async function* customFnStream(_cfg, text, signal, _metadata, observe) {
+        yield* instance(text, signal, observe);
+      }),
       capabilities: resolveTtsCapabilities(ttsConfig),
     };
   }
@@ -355,22 +431,10 @@ function createCustomTtsAdapter(ttsConfig) {
   }
   const capabilities = resolveTtsCapabilities(ttsConfig, instance.capabilities);
   const synth = typeof instance.synthesize === 'function'
-    ? (text, signal, observe) => instance.synthesize(text, signal, observe)
-    : async function* customNormalizedStream(text, signal, observe) {
-        if (!String(text ?? '').trim()) return;
-        const normCfg = {
-          inputFormat: ttsConfig.inputFormat || 'auto',
-          pcmRate: ttsConfig.pcmRate || OUTPUT_RATE,
-          pcmChannels: ttsConfig.pcmChannels || 1,
-          httpMode: ttsConfig.httpMode || 'stream',
-          ...ttsConfig,
-        };
-        try {
-          yield* normalizedSpeech(normCfg, instance.stream, text, signal, observe);
-        } catch (error) {
-          throw requestFailure(error, signal);
-        }
-      };
+    ? wrapNormalizedCustomTts(ttsConfig, async function* customSynthStream(_cfg, text, signal, _metadata, observe) {
+        yield* instance.synthesize(text, signal, observe);
+      })
+    : wrapNormalizedCustomTts(ttsConfig, (cfg, text, signal, metadata) => instance.stream(cfg, text, signal, metadata));
   return {
     synthesize: synth,
     capabilities,
@@ -394,7 +458,11 @@ export function makeAdapters(config) {
     vadScorer: sileroVad,
     warmupVad: sileroVad ? () => sileroVad.warmup() : undefined,
     transcribe: customStt
-      ? (pcm, signal, onFirstByte) => customStt.transcribe(pcm, signal, onFirstByte)
+      ? (pcm, signal, onFirstByte) => transcribeWithDeadline(
+        config.stt,
+        signal,
+        (limited) => customStt.transcribe(pcm, limited, onFirstByte),
+      )
       : senseVoice
         ? (pcm, signal, onFirstByte) => senseVoice.transcribe(pcm, signal, onFirstByte)
         : (pcm, signal, onFirstByte) => transcribe(config.stt, pcm, signal, onFirstByte),
@@ -420,7 +488,11 @@ export function makeAdapters(config) {
     commitTurn: llm.commitTurn,
     ttsCapabilities,
     synthesize: customTts
-      ? (text, signal, observe) => customTts.synthesize(text, signal, observe)
+      ? (text, signal, observe) => withDeadline(
+        config.tts,
+        signal,
+        (limited) => customTts.synthesize(text, limited, observe),
+      )
       : (text, signal, observe) => synthesize(config.tts, text, signal, observe),
   };
 }

@@ -16,6 +16,45 @@ import { orderedSpeech } from './providers/tts-pipeline.mjs';
 
 const KNOWN_V3_FEATURES = new Set(['recover', 'endpoint', 'early', 'shortFirst', 'buffer', 'noise', 'backchannel']);
 const MAX_BUFFERED_PRE_OPEN_MESSAGES = 128;
+const DEFAULT_SESSION_OPEN_TIMEOUT_MS = 10_000;
+
+function logSessionHookError(label, error) {
+  console.warn(`[voice-session] ${label}:`, error?.message || error);
+}
+
+function freezeConfigView(config) {
+  if (!config || typeof config !== 'object') return config;
+  return Object.freeze({ ...config });
+}
+
+function sendableCloseCode(code, fallback = 1011) {
+  const value = Number(code);
+  if (
+    Number.isInteger(value)
+    && (
+      (value >= 1000 && value <= 1014 && value !== 1004 && value !== 1005 && value !== 1006)
+      || (value >= 3000 && value <= 4999)
+    )
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+function closeSocketSafe(socket, code, reason) {
+  try {
+    socket.close(code, reason);
+  } catch (error) {
+    logSessionHookError('socket.close failed; terminating connection', error);
+    try { socket.terminate?.(); } catch { /* ignore terminate failure */ }
+  }
+}
+
+function sessionOpenTimeoutMs(config) {
+  const value = Number(config?.sessionOpenTimeoutMs);
+  if (Number.isFinite(value) && value > 0) return Math.round(value);
+  return DEFAULT_SESSION_OPEN_TIMEOUT_MS;
+}
 
 const MAX_AUDIO_BYTES = OUTPUT_RATE * 2 * 90;
 const PACKET_BYTES = (OUTPUT_RATE * 2) / 10;
@@ -144,13 +183,13 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     connId,
     sessionId: boundSessionId,
     conversation: boundConversation,
-    handshake: {
+    handshake: Object.freeze({
       conversation: boundConversation,
       ticketVerified: Boolean(handshake?.ticketVerified),
       leaseId: String(handshake?.leaseId ?? ''),
       ticketSource: String(handshake?.ticketSource ?? 'none'),
-    },
-    config,
+    }),
+    config: freezeConfigView(config),
   };
   function formatErrorHint(stageName, error) {
     const status = error?.status ?? error?.httpStatus;
@@ -164,7 +203,9 @@ export function attachSession(socket, config, adapters, handshake = {}) {
           error,
         });
         if (typeof custom === 'string' && custom.trim()) return custom.trim();
-      } catch { /* fall back to default hint */ }
+      } catch (error) {
+        logSessionHookError('formatTurnError failed', error);
+      }
     }
     return providerHint(error?.kind, status);
   }
@@ -255,8 +296,9 @@ export function attachSession(socket, config, adapters, handshake = {}) {
             chunks.push(part);
             size += part.length;
           }
-        } catch {
-          return;
+        } catch (error) {
+          logSessionHookError(`backchannel cue synthesis failed for ${JSON.stringify(text)}`, error);
+          continue;
         }
       } else {
         // Public demo samples are synthetic tones. No call to a paid voice provider.
@@ -898,6 +940,8 @@ export function attachSession(socket, config, adapters, handshake = {}) {
   let sessionReady = !hooks?.onSessionOpen;
   let sessionCleanup = null;
   let closeHooksRan = false;
+  let sessionOpening = Boolean(hooks?.onSessionOpen);
+  let preOpenOverflowLogged = false;
   const preOpenMessages = [];
 
   function dispatchMessage(data, binary) {
@@ -933,6 +977,11 @@ export function attachSession(socket, config, adapters, handshake = {}) {
           data: binary ? Buffer.from(data) : data.toString(),
           binary: Boolean(binary),
         });
+      } else if (!preOpenOverflowLogged) {
+        preOpenOverflowLogged = true;
+        console.warn(
+          `[voice-session] pre-open message buffer exceeded ${MAX_BUFFERED_PRE_OPEN_MESSAGES} messages; dropping further frames until the session is ready`,
+        );
       }
       return;
     }
@@ -963,10 +1012,12 @@ export function attachSession(socket, config, adapters, handshake = {}) {
           });
           if (Array.isArray(extra)) {
             for (const f of extra) {
-              if (KNOWN_V3_FEATURES.has(f) && requested.includes(f)) features.add(f);
+              if (KNOWN_V3_FEATURES.has(f) && requested.includes(f) && offered.includes(f)) features.add(f);
             }
           }
-        } catch { /* ignore capability hook errors */ }
+        } catch (error) {
+          logSessionHookError('resolveCapabilities failed', error);
+        }
       }
       vad.adaptive = features.has('noise');
       send({type:'capabilities:active', features:[...features]});
@@ -1021,10 +1072,14 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     sessionCleanup = null;
     void (async () => {
       if (typeof cleanup === 'function') {
-        try { await cleanup(); } catch { /* ignore cleanup error */ }
+        try { await cleanup(); } catch (error) {
+          logSessionHookError('session cleanup failed', error);
+        }
       }
       if (hooks?.onSessionClose) {
-        try { await hooks.onSessionClose(hookContext); } catch { /* ignore close hook error */ }
+        try { await hooks.onSessionClose(hookContext); } catch (error) {
+          logSessionHookError('onSessionClose failed', error);
+        }
       }
     })();
   }
@@ -1038,6 +1093,7 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     const hadPlayed = Boolean(current?.user);
     cancel(false, hadPlayed, 'disconnected');
     releaseVad();
+    if (sessionOpening) return;
     runCloseLifecycle();
   }
 
@@ -1063,35 +1119,68 @@ export function attachSession(socket, config, adapters, handshake = {}) {
     showHistory();
   }
 
+  function failSessionOpen(err) {
+    if (closed) return;
+    closed = true;
+    preOpenMessages.length = 0;
+    closeHooksRan = true;
+    closeSocketSafe(socket, sendableCloseCode(err?.wsCode), 'Session initialization failed');
+  }
+
+  async function runSessionOpen() {
+    const timeoutMs = sessionOpenTimeoutMs(config);
+    let timer = null;
+    let timedOut = false;
+    const openPromise = Promise.resolve().then(() => hooks.onSessionOpen(hookContext));
+    void openPromise.catch(() => {});
+    try {
+      const cleanup = await Promise.race([
+        openPromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            reject(Object.assign(new Error('onSessionOpen timed out'), { wsCode: 1011 }));
+          }, timeoutMs);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      sessionOpening = false;
+      if (closed) {
+        sessionCleanup = typeof cleanup === 'function' ? cleanup : null;
+        runCloseLifecycle();
+        return;
+      }
+      sessionCleanup = typeof cleanup === 'function' ? cleanup : null;
+      sessionReady = true;
+      emitReady();
+      while (preOpenMessages.length && !closed) {
+        const msg = preOpenMessages.shift();
+        dispatchMessage(msg.data, msg.binary);
+      }
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      sessionOpening = false;
+      if (timedOut) {
+        void openPromise.then((cleanup) => {
+          if (typeof cleanup !== 'function') return;
+          return Promise.resolve().then(() => cleanup()).catch((error) => {
+            logSessionHookError('session cleanup failed', error);
+          });
+        }).catch(() => {});
+        failSessionOpen(err);
+        return;
+      }
+      if (closed) {
+        runCloseLifecycle();
+        return;
+      }
+      failSessionOpen(err);
+    }
+  }
+
   if (!hooks?.onSessionOpen) {
     emitReady();
   } else {
-    void Promise.resolve()
-      .then(() => hooks.onSessionOpen(hookContext))
-      .then((cleanup) => {
-        if (closed) {
-          if (typeof cleanup === 'function') {
-            void Promise.resolve().then(() => cleanup()).catch(() => {});
-          }
-          return;
-        }
-        sessionCleanup = typeof cleanup === 'function' ? cleanup : null;
-        sessionReady = true;
-        emitReady();
-        while (preOpenMessages.length && !closed) {
-          const msg = preOpenMessages.shift();
-          dispatchMessage(msg.data, msg.binary);
-        }
-      })
-      .catch((err) => {
-        if (closed) return;
-        closed = true;
-        preOpenMessages.length = 0;
-        closeHooksRan = true;
-        const code = Number.isInteger(err?.wsCode) ? err.wsCode : 1011;
-        try {
-          socket.close(code, 'Session initialization failed');
-        } catch { /* ignore */ }
-      });
+    void runSessionOpen();
   }
 }

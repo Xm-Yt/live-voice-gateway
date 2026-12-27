@@ -20,6 +20,13 @@ const VALID_HOST_ENTRY_RE = /^(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])
 const VALID_VOICE_CONVERSATION_RE = /^[A-Za-z0-9._:-]{1,80}$/;
 const VALID_HTTP_HEADER_RE = /^[A-Za-z0-9-]{1,64}$/;
 const VALID_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const RESERVED_HOOK_AUTH_HEADERS = new Set(['content-type', 'authorization', 'host', 'content-length']);
+const RESERVED_MODEL_ENV_NAMES = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'PWD', 'OLDPWD',
+  'NODE_OPTIONS', 'NODE_PATH', 'NODE_DEBUG',
+  'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH',
+  'PYTHONPATH', 'PYTHONHOME', 'PYTHONSTARTUP',
+]);
 
 export function isLoopbackHost(host) {
   const clean = String(host ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -262,6 +269,9 @@ function readHookConfig(env, requireTurnUrl = false) {
   if (authHeader && !VALID_HTTP_HEADER_RE.test(authHeader)) {
     throw new ConfigError('VOICE_HOOK_AUTH_HEADER must be a valid HTTP header name');
   }
+  if (authHeader && RESERVED_HOOK_AUTH_HEADERS.has(authHeader.toLowerCase())) {
+    throw new ConfigError('VOICE_HOOK_AUTH_HEADER must not override reserved HTTP headers');
+  }
 
   return {
     baseUrl,
@@ -385,6 +395,9 @@ export function readProviderConfig(name, env = process.env, forceMock = false) {
       const modelEnv = env.STT_MODEL_ENV?.trim() || 'ASR_MODEL_DIR';
       if (!VALID_ENV_NAME_RE.test(modelEnv)) {
         throw new ConfigError('STT_MODEL_ENV must be a valid environment variable name');
+      }
+      if (RESERVED_MODEL_ENV_NAMES.has(modelEnv.toUpperCase())) {
+        throw new ConfigError('STT_MODEL_ENV must not override critical process environment variables');
       }
       return {
         mode: 'stdio',
@@ -650,6 +663,7 @@ export function readConfig(env = process.env, forceMock = false) {
   const publicOrigin = parsePublicOrigin(env.VOICE_PUBLIC_ORIGIN);
   const allowedOrigins = parseAllowedOrigins(env.VOICE_ALLOWED_ORIGINS);
   const maxSessions = number(env, 'VOICE_MAX_SESSIONS', 8, 1, 10000);
+  const sessionOpenTimeoutMs = number(env, 'VOICE_SESSION_OPEN_TIMEOUT_MS', 10000, 100, 180000);
   const plugins = parsePluginPaths(env);
 
   const conversationPattern = env.VOICE_CONVERSATION_PATTERN?.trim() || '';
@@ -685,6 +699,7 @@ export function readConfig(env = process.env, forceMock = false) {
     publicOrigin,
     allowedOrigins,
     maxSessions,
+    sessionOpenTimeoutMs,
     plugins,
     defaultConversation,
     conversationPattern,

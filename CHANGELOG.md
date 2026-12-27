@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Deduplicated `VOICE_PLUGIN` / `VOICE_LLM_PLUGIN` loading so `register()` and session hooks run once when both settings point at the same module.
+- Rejected non-sendable `onSessionOpen` WebSocket close codes by falling back to `1011`, and terminated the socket if `close()` still failed, so a bad `err.wsCode` cannot leak the connection or session slot.
+- Intersected `resolveCapabilities` results with server-offered features so hooks cannot re-enable features the server disabled.
+- Kept session cleanup → `onSessionClose` order when the client disconnects during `onSessionOpen`, and added `VOICE_SESSION_OPEN_TIMEOUT_MS` (default 10000) so a hung open hook cannot hold a session slot forever.
+- Logged pre-open message buffer overflow once per session instead of dropping frames silently.
+- Applied `STT_TIMEOUT_MS` / `TTS_TIMEOUT_MS` abort deadlines to custom plugin STT/TTS providers.
+- Normalized custom TTS output from both synthesize functions and `{ stream }` providers (WAV or PCM16LE → 24 kHz mono), and documented the expected audio format.
+- Rejected plugin registration of built-in STT/LLM/TTS provider names, and validated plugin-declared TTS capability fields the same way env overrides are validated.
+- Rejected non-matching `?conversation=` query IDs with HTTP 403 when `VOICE_CONVERSATION_PATTERN` is set, matching ticket enforcement.
+- Passed a shallow frozen config view into plugin hooks, and logged errors from `onSessionClose`, `resolveCapabilities`, `formatTurnError`, and open cleanup callbacks.
+- Guarded `VOICE_HOOK_AUTH_HEADER` against reserved HTTP headers and `STT_MODEL_ENV` against critical process environment variables; continued remaining `VOICE_BACKCHANNEL_SOURCE=tts` cues after a failed cue synthesis.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

@@ -21,7 +21,7 @@ There are two lifecycle hooks corresponding to the two phases of a voice turn:
   - `Authorization: Bearer <VOICE_HOOK_TOKEN>` & `x-voice-hook-token: <VOICE_HOOK_TOKEN>` (if `VOICE_HOOK_TOKEN` is set)
   - `<VOICE_HOOK_AUTH_HEADER>: <VOICE_HOOK_TOKEN>` (optional extra header if `VOICE_HOOK_AUTH_HEADER` is configured, e.g. `X-Custom-Auth`)
 - **Configuration Notes**:
-  - `VOICE_DEFAULT_CONVERSATION` sets the fallback `conversation` value (default `default:main`) when a WebSocket session does not specify one; optional `VOICE_CONVERSATION_PATTERN` enforces a regex on all conversation IDs.
+  - `VOICE_DEFAULT_CONVERSATION` sets the fallback `conversation` value (default `default:main`) when a WebSocket session does not specify one; optional `VOICE_CONVERSATION_PATTERN` enforces a regex on all conversation IDs, including ticket payloads and `?conversation=` query parameters (non-matching IDs are rejected with HTTP 403).
   - Structured `speaker` metadata is always sent when speaker recognition is enabled. Set `SPEAKER_HISTORY_PREFIX=0` if your backend handles `speaker` natively and does not want `[Speaker: Name] ` prepended to `messages[].content`.
 - **JSON Body**:
   ```json

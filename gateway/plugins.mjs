@@ -22,6 +22,18 @@ function normalizeKey(name, label) {
   return key;
 }
 
+function assertNotBuiltinProvider(name, builtins, kind) {
+  if (builtins.has(name)) {
+    throw new TypeError(
+      `Cannot register custom ${kind} provider "${name}": that name is reserved for a built-in provider`,
+    );
+  }
+}
+
+function logPluginHookError(label, error) {
+  console.warn(`[voice-plugin] ${label}:`, error?.message || error);
+}
+
 /**
  * Register a custom pluggable LLM provider.
  * @param {string} name
@@ -32,6 +44,7 @@ export function registerLlmProvider(name, factory) {
   if (!key || typeof factory !== 'function') {
     throw new TypeError('registerLlmProvider requires a provider name and factory function');
   }
+  assertNotBuiltinProvider(key, BUILTIN_LLM_PROVIDERS, 'LLM');
   customLlmProviders.set(key, factory);
 }
 
@@ -64,6 +77,7 @@ export function registerTtsProvider(name, factory) {
   if (typeof factory !== 'function') {
     throw new TypeError('registerTtsProvider requires a factory function');
   }
+  assertNotBuiltinProvider(key, BUILTIN_TTS_PROVIDERS, 'TTS');
   customTtsProviders.set(key, factory);
 }
 
@@ -96,6 +110,7 @@ export function registerSttProvider(name, factory) {
   if (typeof factory !== 'function') {
     throw new TypeError('registerSttProvider requires a factory function');
   }
+  assertNotBuiltinProvider(key, BUILTIN_STT_PROVIDERS, 'STT');
   customSttProviders.set(key, factory);
 }
 
@@ -174,14 +189,18 @@ export function composeSessionHooks(...extraHooks) {
             }
           } catch (error) {
             for (let i = cleanups.length - 1; i >= 0; i -= 1) {
-              try { await cleanups[i](); } catch { /* ignore rollback error */ }
+              try { await cleanups[i](); } catch (cleanupError) {
+                logPluginHookError('onSessionOpen rollback cleanup failed', cleanupError);
+              }
             }
             throw error;
           }
           if (!cleanups.length) return null;
           return async () => {
             for (let i = cleanups.length - 1; i >= 0; i -= 1) {
-              try { await cleanups[i](); } catch { /* ignore cleanup error */ }
+              try { await cleanups[i](); } catch (cleanupError) {
+                logPluginHookError('onSessionOpen cleanup failed', cleanupError);
+              }
             }
           };
         }
@@ -189,7 +208,9 @@ export function composeSessionHooks(...extraHooks) {
     onSessionClose: closeHandlers.length
       ? async (ctx) => {
           for (const handler of closeHandlers) {
-            try { await handler.onSessionClose(ctx); } catch { /* ignore close hook error */ }
+            try { await handler.onSessionClose(ctx); } catch (error) {
+              logPluginHookError('onSessionClose failed', error);
+            }
           }
         }
       : null,
@@ -197,8 +218,12 @@ export function composeSessionHooks(...extraHooks) {
       ? (ctx) => {
           const extra = [];
           for (const handler of capHandlers) {
-            const res = handler.resolveCapabilities(ctx);
-            if (Array.isArray(res)) extra.push(...res);
+            try {
+              const res = handler.resolveCapabilities(ctx);
+              if (Array.isArray(res)) extra.push(...res);
+            } catch (error) {
+              logPluginHookError('resolveCapabilities failed', error);
+            }
           }
           return extra;
         }
@@ -206,8 +231,12 @@ export function composeSessionHooks(...extraHooks) {
     formatTurnError: errHandlers.length
       ? (ctx) => {
           for (const handler of errHandlers) {
-            const hint = handler.formatTurnError(ctx);
-            if (typeof hint === 'string' && hint.trim()) return hint.trim();
+            try {
+              const hint = handler.formatTurnError(ctx);
+              if (typeof hint === 'string' && hint.trim()) return hint.trim();
+            } catch (error) {
+              logPluginHookError('formatTurnError failed', error);
+            }
           }
           return '';
         }
@@ -250,6 +279,7 @@ export async function loadVoicePlugin(pluginSpec, { expectedLlmProvider = '', ba
   if (!['.mjs', '.js'].includes(ext) || !existsSync(resolved) || !statSync(resolved).isFile()) {
     throw new Error(`VOICE_PLUGIN must point to an existing .mjs or .js file: ${raw}`);
   }
+  if (loadedPlugins.has(resolved)) return;
   const url = pathToFileURL(resolved).href;
   const mod = await import(url);
   const api = createPluginApi();
@@ -273,7 +303,11 @@ export async function loadVoicePlugins(pluginSpecs = [], options = {}) {
   const list = Array.isArray(pluginSpecs)
     ? pluginSpecs
     : String(pluginSpecs ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const seen = new Set();
   for (const spec of list) {
+    const key = String(spec ?? '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
     await loadVoicePlugin(spec, options);
   }
 }
